@@ -1,0 +1,387 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+# AlphaPrism 主配置
+# 复权方式:前复权(qfq),与行情软件默认一致
+adjust: "qfq"
+
+# 日线拉取历史(年):结构分析用,拉足够历史
+daily_history_years: 3
+
+# 跟踪池:独立文件 config/watchlist.yaml(CLI 管理:alphaprism pool ...)
+# 持仓上限仍按 设计方案.md §5.3 最多同时 3 只
+
+# 网络策略:国内数据源应直连。本机存在 ALL_PROXY 环境变量指向未运行的本地代理,
+# 会阻断抓取;置 true 则抓取前强制清除代理环境变量。需要走代理时改 false。
+network:
+  no_proxy: true
+
+# 数据源开关
+sources:
+  kline: true         # ETF K线(腾讯直连:日线 qfq / 30分;新浪补当日)
+  wind_amount: true   # 成交额/换手率:Wind 全历史(经 wind-mcp-skill;免费 1000 积分/天)
+  fuyao: true         # 同花顺板块成交占比(X-api-key,key 在 settings.local.yaml)
+  fund_scale: false   # ETF 份额/规模 —— 暂缓(数据源待定,见 fetchers/etf_fund.py)
+  wind: false         # Wind AIFinMarket 行业信息(agent 通道,见 fetchers/wind.py)
+
+# 同花顺板块身份「例外表」(2026-09 由 sector_map 改名而来)。
+#
+# 板块身份的唯一事实源是 SQLite `instrument_profile` 表(自动解析)。
+# 本段**只写例外**,多数标的无需条目:
+#   - 行业 ETF  → 由名称自动映射到 THS 二级行业(881xxx),无需配置;
+#   - 个股      → 由行业指数成分股反查(881xxx 倒排),无需配置。
+# 漏配不再静默失效(自动回退到自动解析),只有「自动解析不对」时才需要写。
+#
+# 字段:
+#   exclude: true        → 不参与板块身份(宽基/主题/债券 ETF 等)
+#   sectors: ["881..TI"] → 人工覆盖自动解析结果(跨行业/名称失配时用)
+#   reason: "..."        → 为什么需要这条例外(可解释,供人工复核)
+#
+# 板块成交占比 = 板块指数成交额 / 全市场成交额(000001.SH + 399106.SZ)。
+fuyao:
+  sector_exceptions:
+    # 自动映射失配:核心词"化工"匹配不到任何二级行业名(THS 二级只有"化学原料"/"化学制品"),
+    # 反而被反向子串匹配误挂到三级子行业(煤化工/氟化工/磷化工)。
+    # 该 ETF 跟踪的是两者整体,故人工覆盖。
+    "516020": {sectors: ["881108.TI", "881109.TI"], reason: "跨化学原料+化学制品,自动映射失配"}
+
+
+# 盘前新闻过滤:板块→关键词(新浪 7x24 命中即算"新催化")。词不够就加,注意别太宽(易误命中)。
+news:
+  # pages 供**现行**盘前链路(morning._build_context)使用:1 页 × 50 条 ≈ 0.8h。
+  # ⚠️ 不要为覆盖隔夜而调大它——现行链路把结果喂给 LLM prompt 且只取 feed[:40],
+  #    调大会让每次盘前多花 ~40s 抓取却几乎不增加有效输入。
+  pages: 1
+  page_size: 50
+  # window_pages 供**新采集链路**(news/collect.py collect_window)使用。
+  # 实测隔夜窗(18.25h)需 26 页 × 50 ≈ 1350 条 → 裁掉窗外后入窗 ~1080 条。
+  # 依据:docs/盘前方案-实施方案.md §六 P0 验收实测。
+  window_pages: 26
+  # ---- Agent 运行时(news/agent.py,P1)----
+  # 预算两级(目标形态 §2.4):单批调用上限 + 全批次总调用上限。
+  # ⚠️ 三个上限**全部由批次数与批大小推导**,这里只调"粒度与余量"。
+  #    实测教训:按"每批 2 次调用"设总量 → 模型逐条调用 classify → 覆盖 40% 就降级。
+  #    熔断跑在正常路径上 = 参数失配(A.8.1)。
+  agent:
+    batch_size: 25              # P0 实测:1080 条 ÷ 25 = 44 批
+    # 每次 classify 应覆盖的消息数(prompt 里同步引导模型按此粒度调用)
+    items_per_classify_call: 5
+    structural_calls_per_batch: 2   # finalize + 余量
+    dig_in_calls_per_batch: 2       # critique / 再分类
+    steps_slack_ratio: 0.5          # 步数余量(容纳被拒动作:占步不占调用)
+    steps_margin: 10                # 步数全局余量
+    max_tokens: 4000                # 单次决策输出上限
+    temperature: 0.1                # 闭集分类要稳定,不要创意
+    # ---- 批次并发(2026-09 新增,默认 4)----
+    # 为什么必须并发:实测 54 批 × 每批 73.8s **串行** = 141.4 min,其中
+    #    **100% 的墙钟时间花在等 LLM 往返**上(采集 0.2 min、落库 ~0 min)。
+    #    即"3 小时"与消息量、与输出长度都无关(r=0.102),纯粹是串行等待。
+    # 收益(离线探针实测,非估算):1/2/4 级 = 1.00x / 2.03x / **4.03x**,
+    #    且**批序、覆盖率、调用数在各级别完全一致** → 并发只改时序,不改语义。
+    #    按 4 折算:141 min → 约 35 min。
+    # 风险(已实测排除):撞 429 **不会让整轮失败** —— `llm.chat` 会跳过该 provider
+    #    自动换下一个(实测 openrouter free 正在 429 时,`chat()` 仍在 1.8s 内
+    #    正常返回)。故并发的代价是"个别批次稍慢",不是"数据坏掉"。
+    # 为什么不再高:8 个 profile 只覆盖 **4 个 provider**,并发远超 provider 数会
+    #    同时打爆所有免费额度;4 是收益接近饱和又不至于团灭的位置。
+    # ⚠️ 语义边界:熔断(连续无效批次)在**波边界**判定,故最多多跑
+    #    `batch_concurrency-1` 批。需要严格串行语义时把它设回 1。
+    batch_concurrency: 4
+    # ---- 关思考(L1 用,2026-09-27 新增)----
+    # L1 是"全量、受约束、**不需要思考**"的一层。思考型模型在 L1 上纯属浪费:
+    #    实测 modelscope/Qwen3.5-27B 开思考时 100.4s/8条、思考 19,253 字;
+    #    关掉后 **7.2s、思考 0 字**(约 14× 提速)。
+    # ⚠️ **参数名各家不同,写错不会报错**(HTTP 仍 200,只是白花 13× 延迟)。
+    #    已实测**可靠**的写法登记在 `alphaprism/llm.py::_THINKING_OFF`:
+    #      modelscope → chat_template_kwargs:{enable_thinking:false}
+    #      groq       → reasoning_effort:"low"
+    #      zhipu      → 不需要(模型本身不思考)
+    #    OpenRouter **故意未登记**:`reasoning:{max_tokens:0}` 实测 3 次里 2 次返空。
+    #    → 它会给告警,不会静默假装关掉了。
+    # ⚠️ **不填 = 不干预**(不是"默认关"):实测开/关思考会改掉约 20% 的标签
+    #    (方向反转 2.5%),所以"关"是需要实测背书的决定,不该由默认值悄悄做掉。
+    #    要关就显式写 `thinking: false`。
+    # ⚠️ 换模型必须重跑契约测试(覆盖率 / 枚举合法率 / 是否思考 / 格式稳定),
+    #    见 docs/盘前方案-性能排查与整改建议.md §十、§十一。
+    # thinking: false
+
+    # ================= 两级架构(L1 固定流水线 + L2 增量增强)=================
+    # 依据:docs/盘前方案-性能排查与整改建议.md §八 / §8.7 / §8.8 / §十四。
+    #
+    # ★★ 理解层走哪条:**已于 2026-09-28 决定切到 `l1`**(用户拍板)。
+    #   `agent` = 旧的自主 Agent(保留可切回,用于 A/B 与回滚)
+    #   `l1`    = 受约束固定流水线(全量消息,一批一次调用,无动作空间)
+    #
+    # 决策依据(都是实测,不是估算):
+    #   - 同输入 A/B(200 条、同模型同思考同并发,只差编排):
+    #       agent → 695.9s / 47 次调用 / 8 批只跑完 6 批 → `degraded` → **灰灯**
+    #       l1    → 101.1s / 5 次调用 / 4 批全跑完 → **红灯**(11 命中)
+    #     即旧路径在**同一批消息上自己降级**了(自主循环烧完单批调用上限);
+    #   - 全窗 1,346 条:l1 覆盖率 **100%**、理解阶段 **11.6 min**、思考 **0 字**、
+    #     provider 白耗 **1.8%**(旧路径 66 min、99.5%、白耗 52%);
+    #   - 逐字段一致率 82–94.5%(polarity 92 / actor_id 94.5 / event_type 86.5 /
+    #     scope 85.5 / severity 82) —— ⚠️ 这是**一致率**,不是准确率;
+    #     准确率要靠人工标注的 golden 集(`scripts/golden_sample.py` 产出的 200 条)。
+    #
+    # ⚠️ **切到 l1 最大的运行风险是额度,不是代码**:L1 钉死一个模型(§11.7),
+    #    于是"这个模型的额度 = 整条链路的额度"。实测免费档一天大约只够
+    #    **2 次全窗**(一轮全窗 ≈ 56 次调用),耗尽后**连 1 条消息都 429** →
+    #    覆盖率掉 → **灯走灰**(诚实,但当天就没有信息了)。
+    #    排查入口:灰灯时看 `news_run.degrade_reason`,那里会写
+    #    `限流/额度:p:modelscope(连续N次)` —— 见 §14.7。
+    # 回滚:把本行改回 `agent` 即可(两条路的 `run` 形状一致,下游无感)。
+    pipeline_mode: l1
+
+    # ---- L1:候选模型白名单(按优先级)----
+    # ★ 语义(2026-09-28 明确):这里列的是**候选**,不是"逐调用降级链"。
+    #   真实跑之前会做一次**预检**,选中的那个模型**锁定整轮**;选谁记进
+    #   `news_run.l1_model`。所以"换模型"只能发生在**轮与轮之间**(显式、留痕),
+    #   **绝不发生在同一轮内部** —— 同一轮混模型 = 灯由两种标定拼成。
+    #   额度不够时:把有额度的合格模型排到前面即可(整轮用它跑完)。
+    #
+    # ⚠️ **候选必须过 L1 契约测试**(覆盖率/非法值/思考/截断),不是"能连上就行"。
+    #    实测(`.tmp/probe_l1_contract.py`,同一批 200 条真实消息 + L1 真实提示词):
+    #      ✅ inkstone/qwen3.8-27b   :覆盖 **100%**、被拒 **0**、思考 **0**(需
+    #         `reasoning_effort:"none"`,见 llm.py 方言表)、21.4s/次、全窗外推 9.6 min
+    #      ✅ modelscope/Qwen3.5-27B :覆盖 100%、被拒 0、思考 0、~45s/次
+    #         (⚠️ 免费档额度一天约只够 2 次全窗,实测当天耗尽 3 次)
+    #      ❌ zhipu/glm-4-flash-250414:覆盖 **28.5%**、被拒 **236** 条
+    #         —— 把 `event_type` 的值填进 `scope`(geopolitics 95 / price_echo 26 …),
+    #            还把行业名填进 `pool_impact.industries`;两次 `finish=length` 截断;
+    #            ~86s/次(外推全窗 115.7 min);与 Qwen 比 severity 只有 42% 一致。
+    #      ⚠️ zhipu/glm-4.7-flash    :**未测出结论**(测的当天 zhipu 侧限流,0/200)
+    #      ⚠️ groq/openai/gpt-oss-20b:**未测**(VPN 故障,403 是地域阻断不是模型问题)
+    #    ⚠️ 换模型必须重跑契约测试并更新本注释 —— "看起来能用"是最贵的错觉。
+    #
+    # ★ 顺序 = 优先级:预检从前往后试,第一个**通过契约**的即本轮模型(锁定整轮)。
+    #   当前首选 modelscope/Qwen3.5-27B(2026-09-29 本分支测试口径:它已过契约,
+    #   覆盖 100%/被拒 0/思考 0;免费档额度一天约 2 次全窗,耗尽→灰灯,诚实)。
+    #   inkstone/qwen3.8-27b 亦已过契约(21.4s/次,更快),作为备选;
+    #   modelscope/Qwen3.8-27B 未单独过契约测试,先用别顶上(预检会验契约)。
+    l1_models:
+      - {provider: modelscope, model: "Qwen/Qwen3.5-27B"}
+      - {provider: modelscope, model: "Qwen/Qwen3.8-27B"}
+      - {provider: inkstone, model: qwen3.8-27b}
+    # ---- L1 预检(额度预警 + 选模型 + 验契约,默认开)----
+    # 做法:拿**本轮第一条真实消息**问一次(60s 超时),要求返回**能过契约校验**的
+    # item;第一个通过的即本轮模型。整批复用时跳过(没必要花这一次调用)。
+    # 全部候选都不通过 → **锁定首选继续**(预检可能误杀)并告警;本轮大概率覆盖率
+    # 不足 → 灯走灰,而 `l1_preflight` 里留着"候选全灭"的证据。
+    # 价值:额度耗尽时**在开跑前就知道**,而不是跑 10 分钟才发现覆盖率只有 28%。
+    l1_preflight: true
+    # L1 单批条数。真实提示词实测(200 条真实消息,`.tmp/probe_l1_tokens.py`):
+    #   25 条 → 1,499 completion token / 23.7s      40 条 → 2,404 / 34.0s
+    #   50 条 → 2,916 / 38.8s                       60 条 → 3,505 / 40.6s
+    #   即 **~58–60 token/条、~218 字符/条**,50 条离 `l1_max_tokens: 8000` 还有 2.7 倍余量,
+    #   且 25/40/50/60 四档全部 `finish=stop`、解析 100%。
+    # ⚠️ 模块常量里原写"50 条 ≈ 3.3k token"是**估算**;实测 completion 侧接近(2.9k),
+    #    但**输入侧**是 9,100 字符 / 5,239 token(系统提示词 3,537 字符也在里面)。
+    l1_batch_size: 50
+    # L1 每批的**有界**补发轮数:补发是修"漏几条",不是重跑整批。
+    l1_max_repairs: 2
+    l1_max_tokens: 8000
+    # ---- L1 并发(**实测选出来的,不是拍的**)----
+    # 同一批 200 条真实消息、批量 50,只改并发(`.tmp/probe_l1_ceiling.py --conc`):
+    #   并发 1 → 180.0s / 6 调用 / **覆盖 100.0%** / 0 次 429
+    #   并发 2 →  84.1s / 5 调用 / **覆盖 100.0%** / 0 次 429   ← 2.14× 且不掉覆盖率
+    #   并发 4 →  45.9s / 11 调用 / **覆盖 25.0%** / provider 级 429(6 试 0 成)
+    # 结论:modelscope 免费档的限流**卡在并发 2 与 4 之间**,4 会直接把灯打成灰
+    # (3 个批 `output_invalid`)。**快不是目标,覆盖率才是** —— 所以钉 2,不钉 4。
+    # ⚠️ 这个数**与 provider 绑定**:换 provider 必须重跑上面那条对照。
+    l1_concurrency: 2
+    # ---- L1 关思考(**前置条件**,见 §11.5 实测)----
+    # 实测 modelscope/Qwen3.5-27B:开思考 100.4s/8条、思考 19,253 字;
+    # 关掉后 **7.2s、思考 0 字**(约 14×)。整轮验证:69.7s → 4.8s。
+    # ⚠️ 分层声明(`l1_thinking` / `l2_thinking`)而不是共用一个 `thinking`:
+    #    旧 Agent 是**对照路径**,关掉它等于同时改掉 A/B 的对照组。
+    # ⚠️ 参数名各家不同、**写错不报错**(HTTP 仍 200,只是白花 13× 延迟);
+    #    可靠写法登记在 `alphaprism/llm.py::_THINKING_OFF`
+    #    (modelscope → chat_template_kwargs:{enable_thinking:false};
+    #     groq → reasoning_effort:"low";zhipu → 不需要;
+    #     OpenRouter **故意未登记** —— 实测 3 次里 2 次返空)。
+    l1_thinking: false
+
+    # ---- 理解窗上界(§4④,2026-09-29)----
+    # 采集窗(上面 window_pages)保持**诚实不裁剪**;理解窗有上界,超界按
+    # **时间倒序**截取(丢的是最旧的,保最贴近开盘的),截掉多少如实记账落库
+    # (`news_run.max_hours / understood_hours / understood_count / dropped_messages`)。
+    # 为什么必须有:周五盘后跑时日历锚定会给出 90.25h 的窗口,而源只留 80.2h——
+    # 不设上界时"采集到多少就理解多少",长假一次 run 理论上要吃 11,548 条。
+    # 普通工作日隔夜窗(18.25h)远低于这两个值 → 完全不受影响。
+    # 0 = 不设上界(旧行为)。
+    max_hours: 36          # 只理解最近 36h(普通隔夜 18.25h 不触发;周末 90h 会触发)
+    max_messages: 2000     # 单轮理解条数硬上限(≈40 批 @50 条/批)
+
+    # ---- L2:增量增强层(只补展示字段,**灯不依赖它**)----
+    # 输入 = 事件簇代表(§3.4 **列表**准入那批)。
+    # ⚠️ **规模是实测的,不是估的**:一次全窗 run(1,346 条消息)有 **727 个目标**,
+    #    不是设计时估的 ~152(§3.4 列表准入比 §3.3 灯准入宽得多)。
+    #    727 / 每批 30 = 25 次调用;**串行 17.5 min,比 L1 本身(11.6 min)还贵** ——
+    #    所以 L2 默认并发 2(它只产出展示字段,却占了一半以上的墙钟)。
+    # 产出 = `entities`(4 字段)/`event_label`/`reasoning`。
+    # **"L2 失败不影响灯色"是构造上的**:L2 跑在 `run_workflow` 之后,灯已经算完;
+    # 且它不回写 `actor_id`(灯用的是 `workflow` 带出来的 `actor_map`)。
+    l2_enabled: true
+    l2_batch_size: 30
+    l2_concurrency: 2
+    l2_max_tokens: 6000
+    l2_thinking: false
+    # L2 目标条数上限(2026-10-01)。L2 只补**展示**字段(entities/event_label/reasoning),
+    # 但长假窗实测 661 个目标 → 23 次调用 ≈ 10.8 min —— 展示层占了整轮 1/3 墙钟。
+    # 超限按**时间倒序**截取(保最新),截掉多少记 `report.l2_dropped`;0 = 不设上限。
+    l2_max_targets: 400
+    # L2 用哪些模型。**不填 = 继承 `l1_models`**(默认行为,推荐)。
+    # 为什么默认继承:L2 补的 `entities` 是看板「实体类型 / 实体归一化」两个板块的
+    #   唯一数据源,换模型 = 换口径;更要紧的是**可追溯** —— 不钉死时 `llm.chat`
+    #   会沿 provider 链一路试,实测一次 L2 调用真的落到了 `groq/openai/gpt-oss-20b`
+    #   (403 后才换走)→ **同一批数据的 `entities` 由不同模型标过**。
+    # 要给 L2 单独配更便宜的模型(它不影响灯,这么配是合理的),就在这里显式写,
+    #   格式同 `l1_models`;但换了就要接受"展示层口径与判定层不同源"。
+    # l2_models:
+    #   - {provider: zhipu, model: glm-4-flash-250414}
+  # ---- actor 别名表(P2,news/normalize.py)----
+  # 归一化必须在 Workflow 侧做(Agent 是概率性的,同一主体两批里可能写法不同)。
+  # 扩展方式:**机器提议 + 人工确认**,与事件类型的扩展机制一致。
+  # ⚠️ 两条防护规则(缺一不可):
+  #   ① 最长匹配优先 —— `美国国务院` 不得被 `美国` 抢先匹配(否则**假合并**);
+  #   ② country 类别名默认不匹配 "别名 + 机构后缀" —— `美国能源部` 不得塌缩为 `美国`。
+  # 命中不到 → actor_id="unknown"(**不猜**;假合并比假分裂更危险)。
+  # 初始内容:手工维护**高频主体**(主要国家、央行、监管机构、国际组织)。
+  actor_aliases:
+    # ---- 国家 / 地区 ----
+    "中国":       {id: "CN",        type: "country"}
+    "美国":       {id: "US",        type: "country"}
+    "欧盟":       {id: "EU",        type: "international_org"}
+    "日本":       {id: "JP",        type: "country"}
+    "韩国":       {id: "KR",        type: "country"}
+    "德国":       {id: "DE",        type: "country"}
+    "法国":       {id: "FR",        type: "country"}
+    "英国":       {id: "UK",        type: "country"}
+    "俄罗斯":     {id: "RU",        type: "country"}
+    "乌克兰":     {id: "UA",        type: "country"}
+    "伊朗":       {id: "IR",        type: "country"}
+    "以色列":     {id: "IL",        type: "country"}
+    "印度":       {id: "IN",        type: "country"}
+    # ---- 美国机构(须显式登记:否则会被 `美国` 吞掉 → 假合并)----
+    "美国国务院": {id: "US_STATE",  type: "government_agency"}
+    "美国国防部": {id: "US_DOD",    type: "government_agency"}
+    "美国能源部": {id: "US_DOE",    type: "government_agency"}
+    "美国财政部": {id: "US_TREAS",  type: "government_agency"}
+    "美国商务部": {id: "US_DOC",    type: "government_agency"}
+    "美国海军":   {id: "US_NAVY",   type: "government_agency"}
+    "白宫":       {id: "US_WH",     type: "government_agency"}
+    "美国国会":   {id: "US_CONG",   type: "government_agency"}
+    # ---- 中国机构 ----
+    "国务院":     {id: "CN_STATE",  type: "government_agency"}
+    "国家发改委": {id: "CN_NDRC",   type: "government_agency"}
+    "发改委":     {id: "CN_NDRC",   type: "government_agency"}
+    "财政部":     {id: "CN_MOF",    type: "government_agency"}
+    "商务部":     {id: "CN_MOFCOM", type: "government_agency"}
+    "工信部":     {id: "CN_MIIT",   type: "government_agency"}
+    "央行":       {id: "PBoC",      type: "central_bank"}
+    "中国人民银行": {id: "PBoC",    type: "central_bank"}
+    "证监会":     {id: "CSRC",      type: "regulator"}
+    "银保监会":   {id: "CBIRC",     type: "regulator"}
+    "上交所":     {id: "SSE",       type: "regulator"}
+    "深交所":     {id: "SZSE",      type: "regulator"}
+    # ---- 境外央行(跨语言同表登记,**不做机器翻译**)----
+    "美联储":     {id: "FED",       type: "central_bank"}
+    "Fed":        {id: "FED",       type: "central_bank"}
+    "Federal Reserve": {id: "FED",  type: "central_bank"}
+    "FOMC":       {id: "FED",       type: "central_bank"}
+    "鲍威尔":     {id: "FED",       type: "central_bank"}
+    "欧洲央行":   {id: "ECB",       type: "central_bank"}
+    "ECB":        {id: "ECB",       type: "central_bank"}
+    "日本央行":   {id: "BOJ",       type: "central_bank"}
+    "英国央行":   {id: "BOE",       type: "central_bank"}
+    "美国证券交易委员会": {id: "SEC", type: "regulator"}
+    "SEC":        {id: "SEC",       type: "regulator"}
+    # ---- 高频政治人物(2026-10-02 补;依据:同一新闻的多来源因 actor=unknown
+    #      不参与合并 → 列表出现重复条目。**人/国家分开登记**:
+    #      普京 ≠ 俄罗斯 —— 否则"俄罗斯农业部"会与"普京讲话"错并(假合并更危险)。
+    #      扩展方式仍是"机器提议 + 人工确认"。)
+    "普京":       {id: "RU_PUTIN",  type: "person"}
+    "特朗普":     {id: "US_TRUMP",  type: "person"}
+    "泽连斯基":   {id: "UA_ZELENSKY", type: "person"}
+    # ---- 国际组织 ----
+    "IMF":        {id: "IMF",       type: "international_org"}
+    "国际货币基金组织": {id: "IMF", type: "international_org"}
+    "世界银行":   {id: "WB",        type: "international_org"}
+    "OPEC":       {id: "OPEC",      type: "international_org"}
+    "欧佩克":     {id: "OPEC",      type: "international_org"}
+    "WTO":        {id: "WTO",       type: "international_org"}
+    # ---- 国名前缀的**公司**(必须显式登记)----
+    # 理由:规则②只拦"机构后缀"(国务院/能源部…),拦不住公司名。
+    # 未登记的 `中国石化` 会被 `中国` 吞掉 → 假合并(目标形态 A.6.1 点名的错例)。
+    # 处置:**显式登记全名**,靠规则①(最长匹配优先)命中;宁可为 unknown,不可错并。
+    "中国石化":   {id: "SINOPEC",   type: "company"}
+    "中国石油化工": {id: "SINOPEC", type: "company"}
+    "中国石油":   {id: "PETROCHINA", type: "company"}
+    "中国海油":   {id: "CNOOC",     type: "company"}
+    "中国移动":   {id: "CMCC",      type: "company"}
+    "中国联通":   {id: "CUCC",      type: "company"}
+    "中国电信":   {id: "CTCC",      type: "company"}
+    "中国神华":   {id: "SHENHUA",   type: "company"}
+    "中国建筑":   {id: "CSCEC",     type: "company"}
+    "中国铁建":   {id: "CRCC",      type: "company"}
+    "中国中铁":   {id: "CREC",      type: "company"}
+    "中国中车":   {id: "CRRC",      type: "company"}
+    "中国平安":   {id: "PINGAN",    type: "company"}
+    "中国人寿":   {id: "CHINALIFE", type: "company"}
+    "中国太保":   {id: "CPIC",      type: "company"}
+    "中国核电":   {id: "CNNP",      type: "company"}
+    "中国广核":   {id: "CGN",       type: "company"}
+    "中国船舶":   {id: "CSSC",      type: "company"}
+    "中国重工":   {id: "CSIC",      type: "company"}
+    "中国电建":   {id: "POWERCHINA", type: "company"}
+    "中国能建":   {id: "ENERGYCN",  type: "company"}
+  keywords:
+    "化工": [化工, 化学原料, 化学制品, 化纤, PEEK, 钛白粉, 纯碱, 化肥]
+    "电池": [电池, 锂电, 固态电池, 碳酸锂, 宁德时代, 比亚迪]
+    "电网设备": [电网, 特高压, 配网, 电力设备, 变压器, 智能电网, 换流]
+    "光伏": [光伏, 硅料, 组件, 逆变器, HJT, TOPCon, 钙钛矿]
+    "通信": [通信, 光模块, CPO, 光通信, 算力, 数据中心, 5G]
+    "半导体设备": [半导体, 晶圆, 光刻, 存储芯片, 国产替代, 中芯国际]
+    "贵金属": [黄金, 白银, 贵金属, 金价, 央行购金, 美联储]
+
+# 30分钟数据拉取窗口(交易日;akshare 分钟接口历史有限)
+kline_30m_days: 10
+
+# 盘中个股模式(docs/盘中个股模式方案-2026-09.md §4):feature flag,
+# 出问题可整体关闭;watchlist 条目可用 type: etf|stock 显式覆盖前缀自动判定。
+intraday:
+  stock_mode: true
+
+  # 风控底座(个股已验证的破位规则下沉为 ETF 兜底,只对 ETF 生效)
+  risk_floor_enabled: true
+  # 强度档: 0=只提示 / 1=禁止新增买入加仓 / 2=强制改减仓
+  # 2 意味着系统替你做卖出决定,与「系统是执行器」的定位相悖,故默认 1;
+  # 确需开启请在 settings.local.yaml 覆盖本项。
+  risk_floor_level: 1
+
+# 日报输出目录
+report_dir: "reports"
+
+# 推送(阶段5):信号强提醒 + 简报静默。webhook/密钥在 settings.local.yaml(已 gitignore)。
+# 通道:feishu / wecom / serverchan;先填 settings.local.yaml 对应 webhook 再置 enabled=true。
+# 2026-08-24:当前版本停用全部手机推送(盘中快照/盘前简报/监控告警/CLI),更高版本恢复时置 enabled=true。
+push:
+  enabled: false
+  channel: feishu
+  llm_summary: true     # 盘后简报附 LLM 今日小结(规则+LLM 混合)
+
+# 盘中监测(阶段5):触发即推;llm_enrich 触发时用 LLM 补一句解读(短超时,失败退回规则消息)。
+monitor:
+  llm_enrich: true
+
+# 盘前催化状态判定 LLM(OpenRouter / SiliconFlow 免费模型,OpenAI 兼容)。
+# profiles = 尝试顺序:配额用尽/失败自动换下一个。key 在 settings.local.yaml llm.<provider>_key。
+# 可选 extra = 透传到请求体的 provider 私有参数,如思考型模型限流省 token:
+#   - {provider: sensenova, model: sensenova-6.8-flash-lite,
+#      base_url: https://token.sensenova.cn/v1, extra: {thinking: "disabled"}}
+llm:
+  profiles:
+    - {provider: zhipu, model: "glm-4-flash-250414"}                    # 智谱免费,实测稳定
+    - {provider: zhipu, model: "glm-4.7-flash"}                         # 智谱免费,偶发限流(切换兜底)
+    - {provider: siliconflow, model: "deepseek-ai/DeepSeek-V3"}         # 已验证,质量高
+    - {provider: siliconflow, model: "Qwen/Qwen2.5-7B-Instruct"}        # 备用(弱但稳)
+    - {provider: openrouter, model: "nvidia/nemotron-3-super-120b-a12b:free"}  # OpenRouter 兜底
+    - {provider: openrouter, model: "google/gemma-4-31b-it:free"}

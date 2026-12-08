@@ -1,0 +1,1383 @@
+<!-- 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TickerView 行情页</title>
+<link rel="stylesheet" href="/static/style.css">
+<!-- 本地 vendor:Vue3 + ECharts 已随仓库内置(CDN 常被墙/不可达导致整页模板未渲染,
+     故改为本地静态引用,离线/内网也能用) -->
+<script src="/static/vendor/vue.global.prod.js"></script>
+<script src="/static/vendor/echarts.min.js"></script>
+</head>
+<body>
+<script>
+/* 页内错误横幅(2026-10-01):任何未捕获 JS 错误直接显示在页面上 ——
+   黑屏时不再"无声失败",报错文本就是第一现场。平时无错误不占版面。 */
+(function () {
+  function report(msg) {
+    var el = document.getElementById("__err_banner");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "__err_banner";
+      el.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:99999;background:#5c1a24;"
+        + "color:#ffd7dc;font:12px/1.6 Consolas,monospace;padding:6px 10px;"
+        + "white-space:pre-wrap;max-height:45vh;overflow:auto";
+      (document.body || document.documentElement).appendChild(el);
+    }
+    el.textContent += msg + "\n";
+    /* 自动回传(静默):报错同时 POST 给服务端落日志,排查不用手抄 */
+    try {
+      fetch("/api/client-error", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ua: navigator.userAgent.slice(0, 120),
+                               url: location.href, msg: String(msg).slice(0, 2000),
+                               at: new Date().toISOString() }) });
+    } catch (_) { /* 回传失败不影响页面 */ }
+  }
+  window.__reportErr = report;
+  window.addEventListener("error", function (e) {
+    report("[error] " + (e.message || e.type) + " @"
+      + (e.filename || "").split("/").pop() + ":" + (e.lineno || ""));
+  });
+  window.addEventListener("unhandledrejection", function (e) {
+    var r = e.reason;
+    report("[promise] " + ((r && (r.stack || r.message)) || r));
+  });
+  setTimeout(function () {
+    // Vue 3 挂载成功会在容器上打 data-v-app —— 这才是"挂上了没有"的真判据。
+    // ⚠️ 别拿"找 .st-dot / table"当判据:这两个元素只存在于盘前/盘中 tab,
+    // 数据 tab(纯 div/canvas)里两者都没有 → 停在数据 tab 会被误报成没渲染
+    // (2026-10-02 实测:页面完全正常,日志里只有 [diag] 没有 [error])。
+    var app = document.getElementById("app");
+    if (!app || (!app.hasAttribute("data-v-app") && !app.querySelector("*"))) {
+      report("[diag] 页面 6s 未见渲染(Vue 未挂载;按 F12 看 Console 里的红字)");
+    }
+  }, 6000);
+})();
+</script>
+
+<div id="app">
+  <!-- ===== 顶栏 ===== -->
+  <header>
+    <div class="logo">Ticker<span>View</span></div>
+    <nav>
+      <button :class="{on: tab==='pm'}" @click="setTab('pm')">盘前</button>
+      <button :class="{on: tab==='pz'}" @click="setTab('pz')">盘中</button>
+      <button :class="{on: tab==='ph'}" @click="setTab('ph')">盘后</button>
+      <button :class="{on: tab==='n2s'}" @click="setTab('n2s')">策略</button>
+      <button :class="{on: tab==='data'}" @click="setTab('data')">数据</button>
+    </nav>
+    <div class="hdr-actions">
+      <button :class="{on: settingsOpen}" @click="openSettings" title="设置 (Esc 关闭)">设置</button>
+      <!-- 全宽视图入口已随 v3.3 下线移除(后端接口同批删除) -->
+    </div>
+  </header>
+
+  <!-- ===== 指数区(常规视图;策略工作台 / 数据面板为全宽视图,同样不显示) ===== -->
+  <div class="idx-strip" v-if="!view && tab!=='n2s' && tab!=='data'">
+    <div class="idx" :class="{danger: idxDanger}" v-for="ix in indices" :key="ix.code">
+      <div class="n"><span>{{ix.name}}</span></div>
+      <div class="v" :class="pxCls(ix.change_pct)">{{fmt(ix.price, ix.price && ix.price>=100 ? 2 : 3)}}</div>
+      <div class="s"><span :class="pxCls(ix.change_pct)">{{pct(ix.change_pct)}}</span></div>
+    </div>
+  </div>
+
+  <!-- ===== 常规视图:自选 + 图表 + 侧栏(策略工作台 / 数据面板时切换为全宽视图) ===== -->
+  <main v-if="!view && tab!=='n2s' && tab!=='data'">
+    <div class="left">
+      <div class="card">
+        <h3>自选股 <span class="dim">点击行内切换图表</span></h3>
+        <div class="add-row">
+          <div class="sug-anchor">
+            <input class="ctl" v-model="newSym" placeholder="代码或关键词,如:半导体 / bdt"
+                   @input="onSymInput" @focus="onSymInput" @blur="onSymBlur"
+                   @keydown.down.prevent="sugMove(1)" @keydown.up.prevent="sugMove(-1)"
+                   @keydown.enter="onSymEnter" @keydown.esc="sugClose">
+            <div v-if="sugOpen" class="sug-list">
+              <div v-for="(s, i) in sugItems" :key="s.symbol" class="sug-item"
+                   :class="{on: i===sugActive, dup: inPool(s.symbol)}"
+                   @mousedown.prevent="pickSug(s)">
+                <span class="s-name">{{s.name}}</span>
+                <span class="s-meta">{{s.symbol}} · {{s.kind}}<i v-if="inPool(s.symbol)"> · 已入池</i></span>
+              </div>
+              <div v-if="!sugItems.length" class="sug-empty">无匹配标的——支持 名称 / 拼音缩写 / 代码</div>
+            </div>
+          </div>
+          <button class="btn" @click="addSymbol">＋ 添加</button>
+        </div>
+        <div v-if="wlMsg" class="dim err-line" style="font-size:11px;margin-bottom:4px">
+          <span>{{wlMsg}}</span><button class="icon-btn" style="transform:scale(.7)" @click="wlMsg=''">✕</button>
+        </div>
+        <div v-if="wlError" class="error err-line" style="margin-bottom:4px">
+          <span>{{wlError}}</span><button class="icon-btn" style="transform:scale(.7)" @click="wlError=''">✕</button>
+        </div>
+        <table class="wl">
+          <thead><tr><th style="width:30px">持</th><th style="width:110px">标的</th><th class="r">现价</th><th class="r">涨跌</th><th class="r">换手</th><th style="width:34px"></th></tr></thead>
+          <tbody>
+            <tr v-for="w in watchlist" :key="w.symbol"
+                :class="{selectable:true, sel: w.symbol===current}"
+                @click="select(w.symbol)">
+              <td><span v-if="holdingOf(w.symbol)" class="tag t-hold" title="持仓">持</span></td>
+              <td class="nm">{{shortName(w.name)}}</td>
+              <td class="px" :class="pxCls(snapChg(w.snapshot))">{{fmtQuote(w.snapshot)}}</td>
+              <td class="px" :class="pxCls(snapChg(w.snapshot))">{{pct(snapChg(w.snapshot))}}</td>
+              <td class="px">{{volRatio(w.snapshot)}}</td>
+              <td><button class="btn mini" @click.stop="removeSymbol(w.symbol)">✕</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="chart-head">
+          <span class="tabs2">
+            <button :class="{on: period==='day'}" @click="setPeriod('day')">日K</button>
+            <button :class="{on: period==='m30'}" @click="setPeriod('m30')">30分K</button>
+            <button :class="{on: period==='min'}" @click="setPeriod('min')">分时</button>
+          </span>
+          <span class="sym">{{currentName}} {{current}}</span>
+        </div>
+        <div v-if="msg" class="error">{{msg}}</div>
+        <div class="qmetrics" v-if="quoteMetrics.price != null">
+          <span>现价 <b :class="pxCls(quoteMetrics.chg)">{{fmt(quoteMetrics.price,3)}}</b></span>
+          <span :class="pxCls(quoteMetrics.chg)">{{pct(quoteMetrics.chg)}}</span>
+          <span>今开 {{fmt(quoteMetrics.open,3)}}</span>
+          <span>最高 {{fmt(quoteMetrics.high,3)}}</span>
+          <span>最低 {{fmt(quoteMetrics.low,3)}}</span>
+          <span>量比 <b>{{fmt(quoteMetrics.volRatio,2)}}</b></span>
+          <span>换手 <b>{{fmt(quoteMetrics.turnover,2)}}%</b></span>
+          <span>成交量 <b>{{fmtVol(quoteMetrics.volume)}}手</b></span>
+          <span>成交额 {{fmtAmt(quoteMetrics.amount)}}</span>
+          <span>5日均量 {{fmtVol(quoteMetrics.ma5v)}}手</span>
+          <span>10日均量 {{fmtVol(quoteMetrics.ma10v)}}手</span>
+        </div>
+        <div class="cwrap" ref="chartEl" style="height:470px"></div>
+      </div>
+    </div>
+
+    <div class="right">
+      <!-- 持仓上下文卡:选中持仓标的时显示(策略 §7 持仓/现金输入 的 UI 落点) -->
+      <div class="card holding-ctx" v-if="holdingOf(current)">
+        <h3>持仓上下文 <span class="dim">{{holdingOf(current).name || current}}</span></h3>
+        <div class="dim" style="font-size:12px;line-height:1.8">
+          成本 <b>{{fmtPrice3(holdingOf(current).cost)}}</b> × {{holdingOf(current).quantity}} 股
+          · 盈亏 <b :class="pxCls(holdPnL(current))">{{pct(holdPnL(current))}}</b>
+          · 状态 {{holdingOf(current).status}}
+        </div>
+      </div>
+
+      <!-- 盘前:仅 隔夜重要消息 + 盘前预案 两块(各自独立圆角框,始终可见) -->
+      <!-- pm-flow:盘前板块解除内部滚动,内容按文档流自然撑开,跟随主滚动条(见 7.x 样式) -->
+      <div class="card side pm-flow" :class="{on: tab==='pm'}">
+        <div v-if="mgError" class="error">{{mgError}}</div>
+
+        <!-- ① 市场状态卡(盘前改造 v4:覆盖宏观利空 + 锚定自选池;灰灯=不知道)
+             ⚠️ 灰灯的三个触发源(数据不可用/分析降级/覆盖不足)都走这里,
+             **不再**把"没拿到数据"显示成绿色「今日正常」。 -->
+        <div class="sub-card" v-if="mgState">
+          <!-- ★ 信息分层重构(2026-10-01):第一行 = 标题+窗口+更新时刻(永不换行的三元素);
+               第二行 = 核心结论(灯色+一句话,放大);第三行 = 开发者小字(命中/覆盖/
+               复用/降级,10px 灰,悬浮有详情)—— 不再把所有维度平铺在一行里挤到换行。 -->
+          <h3>市场状态
+            <span class="dim" style="font-size:11px" :class="{warn: windowWarn}"
+                  :title="windowDetail">
+              {{windowText || '按隔夜消息评估'}}
+            </span>
+            <span style="flex:1"></span>
+            <span v-if="mgRunAtShort" class="st-cov" :class="{warn: !mgCurrent}"
+                  :title="mgCurrent ? mgRunAt : '该轮不是今日窗口,点击「重新分析」获取今日结果'">
+              {{mgRunAtShort}}<template v-if="!mgCurrent"> · 尚未分析今日</template>
+            </span>
+          </h3>
+          <div class="st-row st-main">
+            <span class="st-dot" :class="stClass(mgState.level)"></span>
+            <b class="st-name">{{mgState.name}}</b>
+            <span class="st-hint">{{mgState.hint}}</span>
+          </div>
+          <div class="st-dev">
+            <span v-if="mgState.hits_n">命中 {{mgState.hits_n}} 个事件</span>
+            <span v-if="mgState.bonus && mgState.bonus['利好']">利好 {{mgState.bonus['利好']}} 条(不进灯色)</span>
+            <span v-if="coverageText" :class="{warn: coverageWarn}"
+                  :title="coverageText + (mgCoverage && mgCoverage.uncovered_reason ? '\n(系统运行状况:未覆盖原因见「依据」)' : '')">{{coverageShort}}</span>
+            <span v-if="reuseText" :title="reuseText + '(增量复用:本轮未重新送模型)'">{{reuseShort}}</span>
+            <span v-if="degradeText" class="warn" :title="degradeText">{{degradeShort}}</span>
+          </div>
+          <div class="st-ev">
+            <div v-if="mgState.evidence && mgState.evidence.length" class="ev-fold"
+                 @click="mgEvidenceOpen = !mgEvidenceOpen">
+              {{mgEvidenceOpen ? '▾' : '▸'}} 依据({{mgState.evidence.length}} 行)
+            </div>
+            <template v-if="mgState.evidence && mgState.evidence.length && mgEvidenceOpen">
+              <div v-for="(e,i) in mgState.evidence" :key="i" class="st-ev-line">依据:{{e}}</div>
+            </template>
+            <div v-if="!(mgState.evidence && mgState.evidence.length) && !degradeText"
+                 class="st-ev-line">依据:隔夜无实质利空,催化平静</div>
+          </div>
+          <div v-if="mgState.per_symbol && mgState.per_symbol.length" class="st-syms">
+            <span v-for="s in mgState.per_symbol" :key="s.symbol" class="st-sym"
+                  :class="{sel: mgFilterSym === s.symbol}"
+                  :title="symHitsFull(s) + ' · 点击:消息列表只看该标的命中的条目'"
+                  @click="filterBySymbol(s.symbol)">
+              <span class="st-dot sm" :class="stClass(s.level)"></span>{{shortName(s.name) || s.symbol}}
+              <span v-if="symHitsShort(s)" class="dim">{{symHitsShort(s)}}</span>
+            </span>
+          </div>
+        </div>
+
+        <!-- ② 隔夜重要消息 -->
+        <div class="sub-card pm-news">
+          <h3><span>隔夜重要消息</span>
+            <span class="dim" style="font-size:11px">新浪+东财 · 全部进 Agent,取舍在规则层</span>
+            <span v-if="mgHealthText" class="dim" style="font-size:11px">· {{mgHealthText}}</span>
+            <span style="flex:1"></span>
+            <button class="icon-btn" style="font-size:10px" @click="mgCompact = !mgCompact"
+                    :title="mgCompact ? '当前:紧凑(正文 1 行)· 点击切换舒适(2 行)' : '当前:舒适(正文 2 行)· 点击切换紧凑(1 行)'">
+              {{mgCompact ? '紧凑' : '舒适'}}</button>
+            <button class="icon-btn" @click="refreshMorning" :disabled="mgRefreshing" :title="mgRunAt ? '重新分析(需数分钟)· 上次分析 ' + mgRunAt : '重新分析(重跑完整流水线,需数分钟)'">
+              <svg class="icon" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg" width="15" height="15"><path d="M435.126613 213.864107c-72.799573 13.689173-136.58624 48.523947-182.582613 96.805546-47.080107 49.419947-75.42784 113.012053-75.42784 182.319787v18.06336H39.65952l205.7728 302.967467h0.725333l205.77792-302.967467h-135.04512l-1.005226-17.005227c-0.160427-2.727253-0.303787-6.038187-0.421547-9.965226-0.141653-4.696747-0.216747-8.050347-0.216747-9.95328 0-52.471467 12.337493-102.505813 34.604374-147.97824 20.575573-42.016427 49.640107-80.00512 85.275306-112.28672z m-208.687786 71.970133c53.684907-56.352427 128.984747-96.165547 214.580906-109.489493 6.81472-1.061547 13.568-0.36352 19.478187 1.810773 6.529707 2.397867 12.229973 6.6304 16.242347 12.368213 4.621653 6.60992 6.25664 14.066347 5.067093 21.398187-1.128107 6.956373-4.804267 13.426347-10.868053 18.476373-37.643947 31.327573-68.043093 69.2224-88.773974 111.556267-19.8144 40.461653-30.79168 85.1456-30.79168 132.174507v0.797013h105.05216c5.80608 0 11.40736 1.322667 16.457387 3.800747 5.317973 2.6112 9.837227 6.478507 13.18912 11.4176 3.677867 5.41696 5.522773 11.332267 5.522773 17.3312 0 5.993813-1.8432 11.912533-5.522773 17.334613L275.44064 834.92352c-3.351893 4.939093-7.871147 8.8064-13.18912 11.4176-5.050027 2.47808-10.6496 3.800747-16.452267 3.800747-5.807787 0-11.409067-1.322667-16.457386-3.800747-5.31456-2.609493-9.83552-6.475093-13.192534-11.4176L5.522773 524.81024c-3.682987-5.42208-5.522773-11.3408-5.522773-17.334613 0-5.998933 1.841493-11.91424 5.522773-17.3312 3.355307-4.9408 7.872853-8.8064 13.190827-11.4176 5.04832-2.47808 10.6496-3.800747 16.45568-3.800747h106.385067c4.49536-71.86432 35.643733-137.40544 84.88448-189.09184z"/><path d="M595.3536 812.06784c72.79616-13.687467 136.58112-48.52224 182.57408-96.802133 47.080107-49.419947 75.426133-113.012053 75.426133-182.319787v-18.06336h137.460054l-205.7728-302.967467h-0.728747l-205.7728 302.967467h135.033173l1.01376 17.005227c0.162133 2.747733 0.305493 6.058667 0.421547 9.965226 0.141653 4.696747 0.216747 8.052053 0.216747 9.954987 0 52.46976-12.337493 102.504107-34.604374 147.97824-20.573867 42.013013-49.636693 80.003413-85.266773 112.2816zM804.032853 740.10112c-53.6832 56.352427-128.981333 96.165547-214.577493 109.487787-6.81472 1.05984-13.566293 0.361813-19.478187-1.810774-6.524587-2.397867-12.229973-6.626987-16.242346-12.366506-4.61824-6.60992-6.258347-14.068053-5.0688-21.399894 1.128107-6.95808 4.804267-13.42464 10.86976-18.47296 37.640533-31.32416 68.03968-69.2224 88.77056-111.556266 19.812693-40.46336 30.79168-85.1456 30.79168-132.174507v-0.79872h-105.050454c-5.804373 0-11.405653-1.322667-16.45568-3.800747-5.31456-2.60608-9.833813-6.473387-13.190826-11.415893-3.677867-5.41696-5.522773-11.332267-5.522774-17.3312 0-5.99552 1.8432-11.910827 5.522774-17.332907l210.629973-310.1184c3.3536-4.939093 7.877973-8.8064 13.190827-11.415893 5.046613-2.47808 10.647893-3.800747 16.453973-3.800747 5.80608 0 11.40736 1.322667 16.45568 3.800747 5.316267 2.607787 9.833813 6.473387 13.190827 11.415893l210.629973 310.1184c3.682987 5.42208 5.522773 11.337387 5.522773 17.332907 0 5.998933-1.841493 11.91424-5.522773 17.3312-3.35872 4.944213-7.877973 8.81152-13.192533 11.415893-5.044907 2.47808-10.646187 3.800747-16.45568 3.800747h-106.38848c-4.49536 71.86432-35.642027 137.40544-84.882774 189.09184z"/></svg>
+            </button>
+          </h3>
+          <div class="scrolly">
+          <div v-if="mgRefreshing" class="dim" style="font-size:11px;margin-top:4px"><span class="spinner-dot"></span> 正在抓取隔夜消息并逐条理解(约 1300 条;<b>已标注过的消息会增量复用</b>,不再重复送模型。期间请勿关闭本窗口,否则本轮作废)…</div>
+          <div v-else-if="mgLoading" class="dim" style="font-size:11px;margin-top:4px"><span class="spinner-dot"></span> 读取上次分析结果…</div>
+
+          <!-- 兜底路径:Agent 失败 → 关键词表给"疑似极性/程度",**灯已走灰** -->
+          <div v-if="mgFallbackUsed" class="empty" style="margin-top:6px">
+            <div class="e-t">分析降级 · 仅关键词兜底</div>
+            <div class="e-h">Agent 本轮不可用,以下为关键词命中的<b>疑似</b>条目,未进灯色判断。</div>
+            <div v-for="(f,i) in mgFallback" :key="i" class="nw down" style="margin-top:4px">
+              <span class="dim" style="font-size:11px">{{f.time}}</span>
+              <span class="tag t-warn" style="font-size:10px">疑似{{f.severity === 'high' ? '高危' : '中度'}}</span>
+              {{f.text}}
+            </div>
+          </div>
+
+          <template v-else-if="mgEvents.length">
+            <!-- ★ 精选视图(默认,§5.3):宏观 top2-3 + 每只命中标的 top2-3;
+                 取舍在后端 curate.build_picks(确定性规则),LLM 只产分(L2 importance)。 -->
+            <template v-if="pickMode && mgPicksSections.length">
+              <div v-for="sec in mgPicksSections" :key="sec.label + sec.kind" class="pick-sec">
+                <!-- 路牌式分组标题:10px 浅灰 + 左竖线,绝不抢新闻标题的风头 -->
+                <div class="pick-title">
+                  <span class="pick-tag">{{sec.label}}</span><span class="pick-n">{{sec.n}} 条</span>
+                </div>
+                <event-cluster v-for="e in sec.events" :key="e.representative_id"
+                               :e="e" :open="foldOpen(e)" :dense="mgCompact" @fold="toggleFold"/>
+              </div>
+              <button class="btn" style="margin-top:6px" @click="mgShowAll = true">
+                展开全部 {{mgEvents.length}} 条</button>
+              <div v-if="mgPicks.unscored_n" class="dim" style="font-size:10px;margin-top:4px">
+                (本轮有 {{mgPicks.unscored_n}} 条未打分,按确定性规则排序)
+              </div>
+            </template>
+            <!-- 全量视图:展开全部 / 按标的筛选 -->
+            <template v-else>
+              <div v-if="mgFilterSym" class="dim" style="font-size:11px;margin-top:2px">
+                筛选:{{mgFilterName}}({{mgFilterSym}})命中的消息
+                <button class="icon-btn" style="display:inline-flex;margin-left:4px"
+                        @click="clearFilter" title="清除筛选">✕</button>
+              </div>
+              <event-cluster v-for="(e,i) in mgVisibleEvents" :key="e.representative_id || i"
+                             :e="e" :open="foldOpen(e)" :dense="mgCompact" @fold="toggleFold"/>
+              <button class="btn" style="margin-top:6px"
+                      v-if="pickMode && mgPicksSections.length" @click="mgShowAll = false">
+                收起,只看精选</button>
+            </template>
+          </template>
+
+          <!-- 旧链路载荷(回滚兼容) -->
+          <template v-else-if="mgNews">
+            <div v-if="mgNews.summary" class="shot" style="margin-top:6px">{{mgNews.summary}}</div>
+            <div v-if="mgNews.items.length === 0" class="empty">
+              <svg class="e-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4z"/><path d="M18 8h2a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2"/><line x1="7" y1="8" x2="13" y2="8"/><line x1="7" y1="12" x2="13" y2="12"/><line x1="7" y1="16" x2="13" y2="16"/></svg>
+              <div class="e-t">暂无隔夜重要消息</div><div class="e-h">{{newsEmptyText}}</div>
+            </div>
+            <template v-else>
+              <div v-for="(n,i) in mgNewsMerged" :key="i" class="nw" :class="newsCls(n.impact)">
+                <span>{{impactTag(n.impact)}}</span>
+                <span class="dim" style="font-size:11px">{{n.time}}</span>
+                <b v-if="n.sector" class="dim" style="font-size:11px">[{{n.sector}}]</b>
+                <span v-if="n.source" class="tag t-normal" style="font-size:10px">{{n.source}}</span>
+                <span v-if="n.cross > 1" class="tag t-warn" style="font-size:10px">×{{n.cross}}源</span>
+                <span v-if="n.pm_tag" class="tag" :class="pmTagCls(n.pm_tag)" style="font-size:10px">{{n.pm_tag}}</span>
+                {{n.text}}
+                <div class="dim" style="font-size:11px;margin-top:2px" v-if="n.reason">{{n.reason}}</div>
+              </div>
+            </template>
+          </template>
+
+          <template v-else>
+            <div v-if="mgLoading" class="skeleton"></div>
+            <div v-else class="empty">
+              <svg class="e-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4z"/><path d="M18 8h2a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2"/><line x1="7" y1="8" x2="13" y2="8"/><line x1="7" y1="12" x2="13" y2="12"/><line x1="7" y1="16" x2="13" y2="16"/></svg>
+              <div class="e-t">{{ mgEmptyMsg ? "还没有分析结果" : "还没有隔夜消息" }}</div><div class="e-h">{{ mgEmptyMsg ? mgEmptyMsg : "点击右上角「重新分析」,抓取完整隔夜窗(上一交易日 15:00 → 当日 09:15)并逐条理解。" }}</div>
+            </div>
+          </template>
+          </div>
+        </div>
+
+        <!-- ② 盘前预案:按 docs/盘前方案-旧版.md v3.3 下线(盘前=消息过滤+状态标签,预案性文本无增量)。
+             剧本/纪律接口已随旧版计划层移除(/api/playbook 不再存在)。 -->
+      </div>
+
+      <!-- 盘中 -->
+      <div class="card side" :class="{on: tab==='pz'}">
+        <h3>盘中快照 <span class="dim">大盘 + 选中标的</span></h3>
+        <!-- 模式切换(2026-09-04 个股模式):按标的类型分页;chips 与按钮随模式切换 -->
+        <div class="tech-syms" style="margin-bottom:6px">
+          <button class="chip" :class="{on: snapMode==='etf'}" @click="setSnapMode('etf')">ETF 模式</button>
+          <button class="chip" :class="{on: snapMode==='stock'}" @click="setSnapMode('stock')">个股模式</button>
+        </div>
+        <div v-if="snapChips.length" class="tech-syms">
+          <button v-for="w in snapChips" :key="w.symbol"
+                  class="chip" :class="{on: techCode===w.symbol}"
+                  @click="selectTech(w.symbol)">{{shortName(w.name)}}</button>
+        </div>
+        <div v-else class="empty">
+          <svg class="e-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><path d="M21 7v4h-4"/></svg>
+          <div class="e-t">{{ snapMode==='etf' ? 'ETF 类型下暂无自选标的' : '个股类型下暂无自选标的' }}</div><div class="e-h">先在左侧「自选股」添加标的,再回来生成盘中快照。</div>
+        </div>
+        <div v-if="snapError" class="error">{{snapError}}</div>
+        <div class="btn-row">
+          <button class="btn" @click="loadTechFacts"
+                  :disabled="snapFactsLoading || !techCode" :title="snapMode==='etf' ? '拉取实时行情并生成数据快照与一句话信号,几秒出结果' : '拉取个股实时行情并评估当前风险状态,几秒出结果'"><svg class="bi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>刷新快照<span v-if="snapAt" class="dim" style="font-size:11px;margin-left:6px">{{snapAt}}</span></button>
+          <button class="btn" @click="loadTechAnalysis"
+                  :disabled="snapAnalysisLoading || !techCode" :title="snapMode==='etf' ? '基于最近一次快照做 AI 深度解读(短时间内的重复点击不重复拉行情)' : '基于最近一次风险快照做 AI 解读(只讲风险,不构成操作建议)'"><svg class="bi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>深入分析</button>
+          <button v-if="snapMode==='etf'" class="btn" @click="runCounterfactual"
+                  :disabled="cfLoading || !techCode" title="收盘后手动运行:推演「若跌破/若站上关键位」后的支撑变化(情景推演,非建议)"><svg class="bi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>收盘反事实推演</button>
+        </div>
+
+        <!-- L1 一句话信号(规则引擎确定性,与盘后验证同源;刷新快照后显示) -->
+        <div class="sub-card l1-card" v-if="snapSignal && snapSignal.one_sentence" style="margin-top:10px">
+          <h3>{{ snapSource && snapSource!=='builtin' ? '按你的策略' : (snapMode==='etf' ? '一句话信号' : '风险监控状态') }} <span class="dim">规则计算 · 不含 AI 观点 · {{snapAt || '—'}}<template v-if="snapMode==='etf' && snapSignal.risk_level"> · 风险 {{snapSignal.risk_level}}</template></span></h3>
+          <!-- 来源徽标:建议正文来自用户自己接进来的策略时,贴着这句话说明来源。
+               无绑定时整块不渲染,页面与接入前完全一致。 -->
+          <div class="st-src" v-if="snapSource && snapSource!=='builtin'">
+            <svg class="st-src-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8h3l2-5 2 10 2-5h3"/></svg>
+            <span class="st-src-t">按你接的策略：{{snapStrategyLabel || '你的策略'}}</span>
+            <span class="st-src-x" v-if="snapVerdict && snapVerdict.tri===null">此规则盘中无法判定</span>
+            <span class="st-src-x" v-else-if="snapVerdict && snapVerdict.blocked">{{snapVerdict.blocked_why}}</span>
+            <span class="st-src-x" v-else-if="snapVerdict && snapVerdict.fired">规则已触发</span>
+            <span class="st-src-x" v-else-if="snapVerdict">规则未触发</span>
+            <button class="btn btn-link st-src-btn" v-if="!stUnbinding"
+                    @click="unbindStrategy(techCode)">断开</button>
+            <span class="dim" v-else>断开中…</span>
+            <span class="st-src-err" v-if="stBindError">{{stBindError}}</span>
+          </div>
+          <div class="l1-main" v-if="l1Lines">
+            <div class="l1-line">{{l1Lines.head}}</div>
+            <div class="l1-acts">{{l1Lines.acts}}</div>
+          </div>
+          <!-- 风控底座(独立于策略的强制层):命中就显示,含与用户策略的冲突摊开 -->
+          <div class="st-floor" v-if="snapFloor && snapFloor.active">
+            <div class="st-floor-h">风控底座生效<span class="dim" v-if="snapFloor.level"> · {{snapFloor.level}}</span></div>
+            <div class="st-floor-t">{{snapFloor.note}}</div>
+            <div class="st-floor-t" v-if="snapFloor.blocked_add">已暂停新增买入或加仓，卖出操作不受影响</div>
+            <div class="st-floor-t" v-if="snapFloor.forced_sell">建议已按底座改为减仓</div>
+            <div class="st-floor-t st-floor-cf" v-if="snapFloor.conflict">{{snapFloor.conflict}}</div>
+            <div class="st-floor-n" v-if="snapFloor.threshold_note">{{snapFloor.threshold_note}}</div>
+          </div>
+        </div>
+
+        <!-- 卡1:数据快照(程序计算 · 可复核,与 LLM 完全独立) -->
+        <div class="sub-card tech-card" style="margin-top:10px">
+          <h3>数据快照 <span class="dim">实时行情计算 · {{snapAt || '未刷新'}}</span></h3>
+          <div class="scrolly">
+            <div v-if="snapFactsError" class="error">{{snapFactsError}}</div>
+            <div v-if="snapFactsLoading && !snapFacts" class="skeleton"></div>
+            <div v-if="snapFacts" class="shot" v-html="mdToHtml(snapFacts)"></div>
+            <div v-if="!snapFactsLoading && !snapFacts && !snapFactsError" class="empty">
+              <svg class="e-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M8 17v-4"/><path d="M12 17v-7"/><path d="M16 17v-2"/></svg>
+              <div class="e-t">还没有数据快照</div><div class="e-h">点击上方「刷新快照」,几秒后即可看到实时行情数据与一句话信号。</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 卡2:深入分析(LLM 多周期矛盾推演,失败时降级确定性信号) -->
+        <div class="sub-card tech-card tech-card-analysis" style="margin-top:10px">
+          <h3>深入分析 <span class="dim">{{ snapMode==='etf' ? 'AI 生成 · 多周期解读' : '风险解读 · 不构成操作建议' }} · 基于 {{snapAnalysisAt || '—'}} 数据</span></h3>
+          <div class="scrolly">
+            <div v-if="snapAnalysisError" class="error">{{snapAnalysisError}}</div>
+            <div v-if="snapAnalysisLoading && !snapAnalysis" class="skeleton"></div>
+            <div v-if="snapAnalysis" class="shot" v-html="mdToHtml(snapAnalysis)"></div>
+            <div v-if="!snapAnalysisLoading && !snapAnalysis && !snapAnalysisError" class="empty">
+              <svg class="e-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg>
+              <div class="e-t">还没有深入分析</div><div class="e-h">{{ snapMode==='etf' ? '点击上方「深入分析」,AI 会基于最近一次快照做多周期解读。' : '点击上方「深入分析」,AI 会解读当前风险状态(只讲风险,不构成操作建议)。' }}</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 卡3:反事实推演(盘后·情景分支,手动触发;LLM 失败降级确定性迁移表;仅 ETF 模式) -->
+        <div class="sub-card tech-card tech-card-analysis" style="margin-top:10px" v-if="snapMode==='etf'">
+          <h3>反事实推演 <span class="dim">盘后情景分支 · 非建议</span></h3>
+          <div class="scrolly">
+            <div v-if="cfError" class="error">{{cfError}}</div>
+            <div v-if="cfLoading && !cfMarkdown" class="skeleton"></div>
+            <div v-if="cfMarkdown" class="shot" v-html="mdToHtml(cfMarkdown)"></div>
+            <div v-if="!cfLoading && !cfMarkdown && !cfError" class="empty">
+              <svg class="e-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 7.5v9"/><path d="M18 9.9a10 10 0 0 0-9.5-1.6"/><path d="M18 14.1a10 10 0 0 1-9.5 1.6"/></svg>
+              <div class="e-t">还没有反事实推演</div><div class="e-h">收盘后点击上方「收盘反事实推演」:基于当天完整盘面,推演「若跌破 X / 若站上 Y」的支撑迁移。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 盘后:建议验证日历(MVP:绿=应验 红=未应验 灰=未到期/无方向;点击日期展开详情) -->
+      <div class="card side" :class="{on: tab==='ph'}">
+        <h3>建议验证 <span class="dim">绿=应验 · 红=未应验 · 蓝框=方向待定 · 灰虚线=观望不验证</span>
+          <span style="flex:1"></span>
+          <button class="icon-btn" @click="loadVerifyCalendar(true)" :disabled="vcLoading" title="刷新验证日历">
+            <svg class="icon" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg" width="15" height="15"><path d="M435.126613 213.864107c-72.799573 13.689173-136.58624 48.523947-182.582613 96.805546-47.080107 49.419947-75.42784 113.012053-75.42784 182.319787v18.06336H39.65952l205.7728 302.967467h0.725333l205.77792-302.967467h-135.04512l-1.005226-17.005227c-0.160427-2.727253-0.303787-6.038187-0.421547-9.965226-0.141653-4.696747-0.216747-8.050347-0.216747-9.95328 0-52.471467 12.337493-102.505813 34.604374-147.97824 20.575573-42.016427 49.640107-80.00512 85.275306-112.28672z m-208.687786 71.970133c53.684907-56.352427 128.984747-96.165547 214.580906-109.489493 6.81472-1.061547 13.568-0.36352 19.478187 1.810773 6.529707 2.397867 12.229973 6.6304 16.242347 12.368213 4.621653 6.60992 6.25664 14.066347 5.067093 21.398187-1.128107 6.956373-4.804267 13.426347-10.868053 18.476373-37.643947 31.327573-68.043093 69.2224-88.773974 111.556267-19.8144 40.461653-30.79168 85.1456-30.79168 132.174507v0.797013h105.05216c5.80608 0 11.40736 1.322667 16.457387 3.800747 5.317973 2.6112 9.837227 6.478507 13.18912 11.4176 3.677867 5.41696 5.522773 11.332267 5.522773 17.3312 0 5.993813-1.8432 11.912533-5.522773 17.334613L275.44064 834.92352c-3.351893 4.939093-7.871147 8.8064-13.18912 11.4176-5.050027 2.47808-10.6496 3.800747-16.452267 3.800747-5.807787 0-11.409067-1.322667-16.457386-3.800747-5.31456-2.609493-9.83552-6.475093-13.192534-11.4176L5.522773 524.81024c-3.682987-5.42208-5.522773-11.3408-5.522773-17.334613 0-5.998933 1.841493-11.91424 5.522773-17.3312 3.355307-4.9408 7.872853-8.8064 13.190827-11.4176 5.04832-2.47808 10.6496-3.800747 16.45568-3.800747h106.385067c4.49536-71.86432 35.643733-137.40544 84.88448-189.09184z"/><path d="M595.3536 812.06784c72.79616-13.687467 136.58112-48.52224 182.57408-96.802133 47.080107-49.419947 75.426133-113.012053 75.426133-182.319787v-18.06336h137.460054l-205.7728-302.967467h-0.728747l-205.7728 302.967467h135.033173l1.01376 17.005227c0.162133 2.747733 0.305493 6.058667 0.421547 9.965226 0.141653 4.696747 0.216747 8.052053 0.216747 9.954987 0 52.46976-12.337493 102.504107-34.604374 147.97824-20.573867 42.013013-49.636693 80.003413-85.266773 112.2816zM804.032853 740.10112c-53.6832 56.352427-128.981333 96.165547-214.577493 109.487787-6.81472 1.05984-13.566293 0.361813-19.478187-1.810774-6.524587-2.397867-12.229973-6.626987-16.242346-12.366506-4.61824-6.60992-6.258347-14.068053-5.0688-21.399894 1.128107-6.95808 4.804267-13.42464 10.86976-18.47296 37.640533-31.32416 68.03968-69.2224 88.77056-111.556266 19.812693-40.46336 30.79168-85.1456 30.79168-132.174507v-0.79872h-105.050454c-5.804373 0-11.405653-1.322667-16.45568-3.800747-5.31456-2.60608-9.833813-6.473387-13.190826-11.415893-3.677867-5.41696-5.522773-11.332267-5.522774-17.3312 0-5.99552 1.8432-11.910827 5.522774-17.332907l210.629973-310.1184c3.3536-4.939093 7.877973-8.8064 13.190827-11.415893 5.046613-2.47808 10.647893-3.800747 16.453973-3.800747 5.80608 0 11.40736 1.322667 16.45568 3.800747 5.316267 2.607787 9.833813 6.473387 13.190827 11.415893l210.629973 310.1184c3.682987 5.42208 5.522773 11.337387 5.522773 17.332907 0 5.998933-1.841493 11.91424-5.522773 17.3312-3.35872 4.944213-7.877973 8.81152-13.192533 11.415893-5.044907 2.47808-10.646187 3.800747-16.45568 3.800747h-106.38848c-4.49536 71.86432-35.642027 137.40544-84.882774 189.09184z"/></svg>
+          </button>
+        </h3>
+        <div v-if="vcError" class="error">{{vcError}}</div>
+        <div v-if="vcLoading" class="loading"><span class="spinner-dot"></span> 补判到期建议 + 拉取验证日历…</div>
+        <template v-else-if="vcDays.length">
+          <div v-if="verifiedNote" class="dim" style="font-size:11px;margin:2px 0 8px">{{verifiedNote}}</div>
+          <div class="vc-grid">
+            <div v-for="d in vcDays" :key="d.trade_date" class="vc-day" :class="{open: vcOpenDay===d.trade_date}"
+                 @click="vcOpenDay = (vcOpenDay===d.trade_date ? '' : d.trade_date)">
+              <div class="vc-date">{{shortDay(d.trade_date)}}<span class="dim">{{weekdayCN(d.trade_date)}}</span></div>
+              <div class="vc-cols">
+                <div v-for="it in d.items" :key="d.trade_date+it.symbol" class="vc-cell" :class="vcCls(it)" :title="vcTitle(it)">
+                  <span class="vc-sym">{{shortName(it.name) || it.symbol}}</span>
+                  <span v-if="it.name" class="vc-code">{{it.symbol}}</span>
+                  <span class="vc-out">{{vcOut(it)}}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div v-if="vcOpenDay" class="vc-detail">
+            <div class="vc-dhead">{{vcOpenDay}}<span class="dim" style="font-size:11px"> · 点击日期收起</span></div>
+            <div v-for="it in vcDayItems" :key="it.symbol" class="vc-item">
+              <div class="vc-item-head">{{shortName(it.name) || it.symbol}}<span v-if="it.name" class="vc-code-in">{{it.symbol}}</span>
+                <b v-if="it.category">建议:{{it.category}}</b>
+                <span v-if="it.state_word" class="dim">状态:{{it.state_word}}</span>
+                <span v-if="it.degraded" class="tag t-warn" title="生成该条时部分行情数据缺失,仅供参考">数据不全</span>
+              </div>
+              <div class="dim" style="font-size:11px">锚定价 {{fmtPx(it.anchor_price)}}</div>
+              <div class="vc-item-rs" v-if="it.direction">
+                <span class="vc-r" :class="vcCls(it,'3')">3日·{{it.out3 || '待定'}}{{fmtMove(it.move3)}}</span>
+                <span class="vc-r" :class="vcCls(it,'5')">5日·{{it.out5 || '待定'}}{{fmtMove(it.move5)}}</span>
+              </div>
+              <div class="dim" style="font-size:11px" v-else>无方向(观望/持有) · 只记录,不参与对错验证</div>
+              <div class="vc-item-md" v-if="splitSentence(it.one_sentence)">
+                <div v-if="splitSentence(it.one_sentence).acts">{{splitSentence(it.one_sentence).acts}}</div>
+                <div v-else>{{splitSentence(it.one_sentence).head}}</div>
+              </div>
+              <div class="vc-item-md dim" v-else-if="it.summary">{{it.summary}}</div>
+            </div>
+          </div>
+        </template>
+        <div v-else-if="!vcLoading" class="empty">
+          <svg class="e-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          <div class="e-t">还没有历史建议</div>
+          <div class="e-h">在盘中点「刷新快照」,当天的建议会自动记录在这里;有方向的 3/5 个交易日后自动验证对错,观望的只记录不验证。</div>
+        </div>
+      </div>
+
+      <!-- 设置:已重构为居中弹窗(Modal),见下方 .set-modal(模型 / 持仓 / 通用) -->
+    </div>
+  </main>
+
+  <!-- ===== 数据面板(全宽视图):系统质量账单 =====
+       零 LLM 只读,懒刷新(进 tab 才拉)。9 个板块按"重要性"落位,判断标准 =
+       **这个数字错了会不会让我做错决策**:
+         ① KPI 顶排 —— 能不能信(应验率 / 价格回声 / 覆盖率 / 样本量 / alpha)
+         ② 趋势 + 曲线 —— 会不会变好(覆盖率·兜底逐轮 / alpha 累计)
+         ③ 三个排行 —— 定位到具体项(事件类型 / 未覆盖原因 / 高频实体)
+         ④ 六张小卡 —— 异常时才看(修正 / 调用 / 兜底 / 枚举 / 实体 / 价格回声)
+       诚实约定:样本不足的组显式标注(n<20 标琥珀),空值显示「—」不冒充 0%,
+       新旧两套口径分列不合并(§4.3),分层单维不做交叉(§5.4)。 -->
+  <main v-if="!view && tab==='data'" class="db-main">
+    <div class="db-top">
+      <div class="db-top-t">
+        <h2>系统质量账单</h2>
+        <span class="dim">消息处理质量 · 数据需 2–4 周积累</span>
+      </div>
+      <button class="icon-btn" @click="loadBoards(true)" :disabled="dbLoading" title="刷新">
+        <svg class="icon" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg" width="15" height="15"><path d="M435.126613 213.864107c-72.799573 13.689173-136.58624 48.523947-182.582613 96.805546-47.080107 49.419947-75.42784 113.012053-75.42784 182.319787v18.06336H39.65952l205.7728 302.967467h0.725333l205.77792-302.967467h-135.04512l-1.005226-17.005227c-0.160427-2.727253-0.303787-6.038187-0.421547-9.965226-0.141653-4.696747-0.216747-8.050347-0.216747-9.95328 0-52.471467 12.337493-102.505813 34.604374-147.97824 20.575573-42.016427 49.640107-80.00512 85.275306-112.28672z m-208.687786 71.970133c53.684907-56.352427 128.984747-96.165547 214.580906-109.489493 6.81472-1.061547 13.568-0.36352 19.478187 1.810773 6.529707 2.397867 12.229973 6.6304 16.242347 12.368213 4.621653 6.60992 6.25664 14.066347 5.067093 21.398187-1.128107 6.956373-4.804267 13.426347-10.868053 18.476373-37.643947 31.327573-68.043093 69.2224-88.773974 111.556267-19.8144 40.461653-30.79168 85.1456-30.79168 132.174507v0.797013h105.05216c5.80608 0 11.40736 1.322667 16.457387 3.800747 5.317973 2.6112 9.837227 6.478507 13.18912 11.4176 3.677867 5.41696 5.522773 11.332267 5.522773 17.3312 0 5.993813-1.8432 11.912533-5.522773 17.334613L275.44064 834.92352c-3.351893 4.939093-7.871147 8.8064-13.18912 11.4176-5.050027 2.47808-10.6496 3.800747-16.452267 3.800747-5.807787 0-11.409067-1.322667-16.457386-3.800747-5.31456-2.609493-9.83552-6.475093-13.192534-11.4176L5.522773 524.81024c-3.682987-5.42208-5.522773-11.3408-5.522773-17.334613 0-5.998933 1.841493-11.91424 5.522773-17.3312 3.355307-4.9408 7.872853-8.8064 13.190827-11.4176 5.04832-2.47808 10.6496-3.800747 16.45568-3.800747h106.385067c4.49536-71.86432 35.643733-137.40544 84.88448-189.09184z"/><path d="M595.3536 812.06784c72.79616-13.687467 136.58112-48.52224 182.57408-96.802133 47.080107-49.419947 75.426133-113.012053 75.426133-182.319787v-18.06336h137.460054l-205.7728-302.967467h-0.728747l-205.7728 302.967467h135.033173l1.01376 17.005227c0.162133 2.747733 0.305493 6.058667 0.421547 9.965226 0.141653 4.696747 0.216747 8.052053 0.216747 9.954987 0 52.46976-12.337493 102.504107-34.604374 147.97824-20.573867 42.013013-49.636693 80.003413-85.266773 112.2816zM804.032853 740.10112c-53.6832 56.352427-128.981333 96.165547-214.577493 109.487787-6.81472 1.05984-13.566293 0.361813-19.478187-1.810774-6.524587-2.397867-12.229973-6.626987-16.242346-12.366506-4.61824-6.60992-6.258347-14.068053-5.0688-21.399894 1.128107-6.95808 4.804267-13.42464 10.86976-18.47296 37.640533-31.32416 68.03968-69.2224 88.77056-111.556266 19.812693-40.46336 30.79168-85.1456 30.79168-132.174507v-0.79872h-105.050454c-5.804373 0-11.405653-1.322667-16.45568-3.800747-5.31456-2.60608-9.833813-6.473387-13.190826-11.415893-3.677867-5.41696-5.522773-11.332267-5.522774-17.3312 0-5.99552 1.8432-11.910827 5.522774-17.332907l210.629973-310.1184c3.3536-4.939093 7.877973-8.8064 13.190827-11.415893 5.046613-2.47808 10.647893-3.800747 16.453973-3.800747 5.80608 0 11.40736 1.322667 16.45568 3.800747 5.316267 2.607787 9.833813 6.473387 13.190827 11.415893l210.629973 310.1184c3.682987 5.42208 5.522773 11.337387 5.522773 17.332907 0 5.998933-1.841493 11.91424-5.522773 17.3312-3.35872 4.944213-7.877973 8.81152-13.192533 11.415893-5.044907 2.47808-10.646187 3.800747-16.45568 3.800747h-106.38848c-4.49536 71.86432-35.642027 137.40544-84.882774 189.09184z"/></svg>
+      </button>
+    </div>
+
+    <div v-if="dbError" class="error card">{{dbError}}</div>
+    <div v-if="dbLoading && !dbHas" class="card loading"><span class="spinner-dot"></span> 正在汇总…</div>
+    <div v-else-if="!dbHas" class="card empty">
+      <div class="e-t">还没有数据</div>
+      <div class="e-h">跑几天盘前流程后开始有数据,需 2–4 周积累。</div>
+    </div>
+
+    <template v-else>
+      <!-- ① KPI 顶排:能不能信 -->
+      <div class="db-kpis">
+        <div class="card kpi" v-for="k in dbKpis" :key="k.t">
+          <div class="kpi-t">{{k.t}}<span v-if="k.warn" class="tag t-warn">样本不足</span></div>
+          <div class="kpi-v" :class="k.cls">{{k.v}}</div>
+          <div class="kpi-s">{{k.s}}</div>
+        </div>
+      </div>
+
+      <!-- ② 趋势 + 信息层 alpha 累计:会不会变好 -->
+      <div class="db-row2">
+        <div class="card">
+          <h3>覆盖率趋势
+            <span class="dim">红点 = 当天降级 / 数据缺失 / 改用关键词表</span>
+          </h3>
+          <div class="db-chart" ref="dbTrendEl" v-if="dbCov && dbCov.series && dbCov.series.length"></div>
+          <div class="db-hint" v-else>跑过一次盘前流程后才有</div>
+        </div>
+        <div class="card">
+          <h3>信息层 alpha 累计</h3>
+          <div class="db-chart db-chart-sm" ref="dbAlphaEl" v-if="dbAlpha && dbAlpha.new && dbAlpha.new.length >= 2"></div>
+          <div class="db-hint" v-else>每条已回填的消息落一个点,20 个交易日后才有读数</div>
+        </div>
+      </div>
+
+      <!-- ③ 三个排行:定位到具体项(Show 只截断前端显示,不动接口) -->
+      <div class="db-row3">
+        <div class="card rank">
+          <h3>事件类型应验率 <span class="dim">条长 = 应验率</span>
+            <span style="flex:1"></span>
+            <span class="rank-show">
+              <button v-for="o in [10,20,50,'all']" :key="o" :class="{on: dbShow.type===o}"
+                      @click="dbSetShow('type',o)">{{o}}</button>
+            </span>
+          </h3>
+          <div class="rank-list" v-if="dbRankType.length">
+            <div class="rank-row" v-for="(r,i) in dbRows(dbRankType,'type')" :key="r.key">
+              <span class="rank-i">{{i+1}}</span>
+              <span class="rank-bar-wrap">
+                <span class="rank-nm" :title="r.key">{{r.key}}</span>
+                <span class="rank-bar"><i :style="{width: dbBarW(r.hit_rate, 1)}"></i></span>
+                <span class="rank-v" :class="{warn: r.small_sample}">{{dbRate(r.hit_rate)}} · n={{r.n}}</span>
+              </span>
+            </div>
+          </div>
+          <div class="db-hint" v-else>还没有已回填的验证记录</div>
+        </div>
+
+        <div class="card rank">
+          <h3>未覆盖原因 <span class="dim">条长 = 占比</span>
+            <span style="flex:1"></span>
+            <span class="rank-show">
+              <button v-for="o in [10,20,50,'all']" :key="o" :class="{on: dbShow.reason===o}"
+                      @click="dbSetShow('reason',o)">{{o}}</button>
+            </span>
+          </h3>
+          <div class="rank-list" v-if="dbRankReason.length">
+            <div class="rank-row" v-for="(r,i) in dbRows(dbRankReason,'reason')" :key="r.key">
+              <span class="rank-i">{{i+1}}</span>
+              <span class="rank-bar-wrap">
+                <span class="rank-nm" :title="r.text">{{r.text || r.key}}</span>
+                <span class="rank-bar warn"><i :style="{width: dbBarW(r.n, dbMax(dbRankReason,'n'))}"></i></span>
+                <span class="rank-v">{{r.n}} 次</span>
+              </span>
+            </div>
+          </div>
+          <div class="db-hint" v-else>没有漏掉的消息</div>
+        </div>
+
+        <div class="card rank">
+          <h3>高频实体 <span class="dim">条长 = 标签条数</span>
+            <span style="flex:1"></span>
+            <span class="rank-show">
+              <button v-for="o in [10,20,50,'all']" :key="o" :class="{on: dbShow.actor===o}"
+                      @click="dbSetShow('actor',o)">{{o}}</button>
+            </span>
+          </h3>
+          <div class="rank-list" v-if="dbRankActor.length">
+            <div class="rank-row" v-for="(r,i) in dbRows(dbRankActor,'actor')" :key="r.actor_id">
+              <span class="rank-i">{{i+1}}</span>
+              <span class="rank-bar-wrap">
+                <span class="rank-nm" :title="r.label">{{r.label}}</span>
+                <span class="rank-bar"><i :style="{width: dbBarW(r.n, dbMax(dbRankActor,'n'))}"></i></span>
+                <span class="rank-v">{{r.n}} 条</span>
+              </span>
+            </div>
+          </div>
+          <div class="db-hint" v-else>暂无实体标签</div>
+        </div>
+      </div>
+
+      <!-- ④ 六张小卡:异常/低频时才看;点 ▾ 下钻明细 -->
+      <div class="db-row6">
+        <div class="card mini" v-for="m in dbMinis" :key="m.key">
+          <h3>{{m.t}}
+            <span style="flex:1"></span>
+            <span v-if="m.small" class="tag t-warn" style="font-size:10px">样本不足 n&lt;20</span>
+            <button class="icon-btn" @click="loadBoardDetail(m.key)"
+                    :title="'下钻 ' + m.t">{{dbDetail[m.key] ? '▴' : '▾'}}</button>
+          </h3>
+          <div class="error" v-if="m.error">{{m.error}}</div>
+          <div class="mini-cells">
+            <div class="mini-cell" v-for="(c,i) in m.cells" :key="i" :class="{warn: c.warn}">
+              <div class="mini-v" v-if="c.w != null">
+                {{c.v}}<span class="mini-bar"><i :style="{width: dbRateW(c.w)}"></i></span>
+              </div>
+              <div class="mini-v" v-else>{{c.v}}</div>
+              <div class="mini-s">{{c.s}}</div>
+            </div>
+          </div>
+          <div class="db-note" v-if="m.hint">{{m.hint}}</div>
+          <div class="db-detail" v-if="dbDetail[m.key]">
+            <div class="dim" style="font-size:11px" v-if="(dbDetail[m.key].rows||[]).length">{{(dbDetail[m.key].rows||[]).length}} 行明细</div>
+            <div class="dim" style="font-size:11px" v-else>没有可下钻的明细</div>
+            <div v-for="(r,i) in (dbDetail[m.key].rows||[]).slice(0,50)" :key="i"
+                 class="db-detail-row">{{dbRowText(r)}}</div>
+          </div>
+        </div>
+      </div>
+    </template>
+  </main>
+
+  <!-- ===== 策略工作台(NL2Strat):一句话出回测 · 全宽视图 ===== -->
+  <main v-if="!view && tab==='n2s'" class="n2s-main">
+    <div class="n2s-left">
+      <div class="card">
+        <h3>一句话出回测 <span class="dim">自然语言 → 可回测策略文件</span></h3>
+        <div class="n2s-examples">
+          <button class="chip" v-for="(ex,i) in n2sExamples" :key="i" @click="n2sText=ex"
+                  :disabled="n2sActive || n2sBatchActive" :title="ex">{{ex}}</button>
+        </div>
+        <textarea class="n2s-input" v-model="n2sText" rows="5" :disabled="n2sActive || n2sBatchActive"
+          placeholder="用一句自然语言描述策略,标的可写代码或名称,例如:中微公司,2024年全年,收盘突破20日新高全仓买入,跌破成本8%止损清仓"></textarea>
+        <div class="btn-row">
+          <button class="btn primary" @click="runN2s"
+                  :disabled="n2sActive || n2sBatchActive || n2sBusy || !n2sText.trim()">
+            <span v-if="n2sActive || n2sBusy || n2sBatchActive" class="spinner-dot"></span>{{ n2sBusy ? "发起中…" : ((n2sActive || n2sBatchActive) ? "运行中…" : "生成并回测") }}</button>
+          <button class="btn" v-if="n2sJob || n2sDetail || n2sBatch" @click="newN2s">新的一轮</button>
+          <span class="dim n2s-msg" v-if="n2sMsg">{{n2sMsg}}</span>
+        </div>
+        <div v-if="n2sError" class="n2s-error">{{n2sError}}</div>
+        <!-- R5 写法引导:支持的表达白话清单(词库维度表驱动,默认收起) -->
+        <div class="n2s-guide" v-if="n2sGuide && (n2sGuide.supported.length || n2sGuide.unsupported.length)">
+          <span class="n2s-detail" @click="n2sGuideOpen=!n2sGuideOpen">
+            {{n2sGuideOpen ? "▲ 收起支持的表达" : "▼ 支持的表达(能说什么 / 什么不能做)"}}
+          </span>
+          <div class="n2s-guide-body" v-if="n2sGuideOpen">
+            <div class="n2s-guide-t ok">能表达(说法举例)</div>
+            <div class="n2s-guide-row" v-for="s in n2sGuide.supported" :key="'gs'+s.name">
+              <b>{{s.name}}</b><span v-if="s.hint">{{s.hint}}</span>
+            </div>
+            <div class="n2s-guide-t warn">表达不了(会明说原因并给最接近的写法,不硬凑)</div>
+            <div class="n2s-guide-row bad" v-for="u in n2sGuide.unsupported" :key="'gu'+u.name">
+              <b>{{u.name}}</b><span>{{u.why}}</span>
+            </div>
+            <div class="n2s-guide-foot">不用记格式:直接用自己的话说,缺关键信息会追问,表达不了的会告诉你原因。</div>
+          </div>
+        </div>
+        <div class="set-footnote">回测含佣金与滑点,可能中途追问;支持一次输入 2~6 个标的(代码或名称),回测后自动按收益排名。</div>
+      </div>
+
+      <div class="card n2s-runs-card">
+        <h3>历史运行 <span class="dim">含命令行工具的运行记录 · 点击回看</span>
+          <span style="flex:1"></span>
+          <button class="icon-btn" @click="loadN2sRuns" title="刷新">
+            <svg viewBox="0 0 16 16"><path d="M13.65 2.35A8 8 0 1 0 16 8h-1.5A6.5 6.5 0 1 1 8 1.5c1.66 0 3.18.62 4.35 1.65L9.5 6H16V-.5l-2.35 2.85z" transform="translate(0 1.5) scale(.9)"/></svg>
+          </button>
+        </h3>
+        <div class="scrolly" :class="n2sRuns.length ? 'scrolly-20' : ''">
+          <div v-if="!n2sRuns.length" class="empty">
+            <svg class="e-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 17H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-4m-4 0v4m0-4 2 2m-2-2-2 2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <div class="e-t">还没有运行记录</div>
+            <div class="e-h">在上方输入一句自然语言策略发起运行;用命令行工具跑的记录也会出现在这里。</div>
+          </div>
+          <div v-for="r in n2sRuns" :key="r.run_id" class="n2s-run" @click="openN2sRun(r.run_id)"
+               :title="r.input_text || r.run_id">
+            <span class="n2s-badge" :class="n2sBadgeCls(r)">{{n2sBadgeText(r)}}</span>
+            <span class="n2s-run-text">{{n2sRunTitle(r)}}</span>
+            <span class="dim n2s-run-time">{{(r.created_at||'').slice(5,16)}}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="n2s-right">
+      <!-- R6① 多标的对比:同一策略同时跑多个标的 + 汇总排行 -->
+      <div class="card n2s-batch-card" v-if="n2sBatch">
+        <h3>多标的对比 <span class="dim">{{n2sBatch.symbols.length}} 个标的 · 同一策略{{n2sBatch.done ? " · 点任意一行看详情" : " · 运行中"}}</span>
+          <span style="flex:1"></span>
+          <button class="btn n2s-mini" v-if="n2sBatchActive" @click="cancelN2sBatch"
+                  title="停止仍在运行的标的(已完成的结果保留)">取消</button>
+        </h3>
+        <table class="n2s-batch-tab">
+          <thead><tr>
+            <th>标的</th><th>状态</th><th>总收益</th><th>同期买入持有</th>
+            <th>超额</th><th>最大回撤</th><th>交易</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="r in n2sBatchRows" :key="r.run_id" @click="openN2sBatchRow(r.run_id)"
+                :class="{on: (n2sDetail && n2sDetail.run_id === r.run_id) || (n2sJob && n2sJob.run_id === r.run_id)}"
+                :title="r.symbol_name ? r.symbol + '（' + r.symbol_name + '）· 点一下看完整结果' : '点一下看完整结果'">
+              <td class="sym">{{r.symbol}}<span class="dim" v-if="r.symbol_name"> {{r.symbol_name}}</span></td>
+              <td><span class="n2s-badge" :class="n2sBatchBadge(r).cls">{{n2sBatchBadge(r).text}}</span></td>
+              <td :class="pxCls(n2sBatchCell(r,'total_return_pct'))">{{n2sMetric(n2sBatchCell(r,'total_return_pct'),'%')}}</td>
+              <td>{{n2sMetric(n2sBatchCell(r,'bench'),'%')}}</td>
+              <td :class="pxCls(n2sBatchCell(r,'excess'))">{{n2sMetric(n2sBatchCell(r,'excess'),'%')}}</td>
+              <td class="down">{{n2sMetric(n2sBatchCell(r,'max_drawdown_pct'),'%')}}</td>
+              <td>{{n2sMetric(n2sBatchCell(r,'trade_count'),'')}}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="n2s-batch-foot">{{n2sBatch.done ? "按总收益从高到低排列;点任意一行查看该标的的完整结果。" : "各标的同时运行;全部完成后按总收益从高到低排列。"}}</div>
+      </div>
+
+      <!-- 运行进度(有内存作业时) -->
+      <div class="card" v-if="n2sJob">
+        <h3>运行进度 <span class="dim">{{n2sStepText}}</span>
+          <span style="flex:1"></span>
+          <button class="btn n2s-mini" v-if="n2sActive" @click="cancelN2s"
+                  title="在下一个可暂停处停止并挂起(正在进行的大模型调用无法打断)">{{n2sJob.cancelling ? "取消中…" : "取消"}}</button>
+        </h3>
+        <div class="n2s-steps">
+          <div v-for="s in n2sSteps" :key="s.label" class="n2s-step" :class="s.cls">{{s.label}}</div>
+        </div>
+        <div class="n2s-log" v-if="n2sEvents.length">
+          <div v-for="(e,i) in n2sEvents.slice(-24)" :key="i" class="n2s-log-line">{{n2sEventLine(e)}}</div>
+        </div>
+      </div>
+
+      <!-- 追问卡(挂起等待裁决):白话渲染,原文案可展开 -->
+      <div class="card n2s-ask" v-if="n2sJob && n2sJob.state==='waiting_input' && n2sJob.questions.length">
+        <h3>需要你的输入 <span class="dim">答复后续跑,已完成的阶段不重跑</span></h3>
+        <div v-for="q in n2sJob.questions" :key="q.qid" class="n2s-ask-item">
+          <div class="n2s-explain" v-if="q.plain">{{q.plain.explain}}</div>
+          <div class="n2s-q">{{q.plain ? q.plain.text : q.text}}</div>
+          <div class="n2s-opts" v-if="n2sAskOpts(q).length">
+            <button class="chip" v-for="o in n2sAskOpts(q)" :key="o.value" @click="answerN2s(o.value)"
+                    :title="o.label || o.value">{{o.label}}</button>
+          </div>
+          <div class="add-row">
+            <input class="ctl" v-model="n2sAnswer" :placeholder="q.default_hint || '或直接输入答复…'"
+                   @keydown.enter="answerN2s(n2sAnswer)">
+            <button class="btn" @click="answerN2s(n2sAnswer)">答复</button>
+          </div>
+          <div class="n2s-detail" v-if="q.plain" @click="toggleN2sDetail(q.qid)">
+            {{n2sAskDetail===q.qid ? "▲ 收起技术详情" : "▼ 技术详情(原文)"}}
+          </div>
+          <div class="n2s-detail-text" v-if="q.plain && n2sAskDetail===q.qid">{{q.plain.detail}}</div>
+        </div>
+      </div>
+
+      <!-- 结果卡(终局:内存作业结果或历史回看) -->
+      <div class="card" v-if="n2sResult">
+        <h3>{{n2sResultTitle}}
+          <span style="flex:1"></span>
+          <button class="btn n2s-mini" v-if="n2sConnectable" @click="openN2sConnect"
+                  title="把这个策略接到盘中:盘中会按你写的规则判断触发,不系统替你决定买卖">接到盘中</button>
+          <button class="btn n2s-mini" v-if="n2sYamlText" @click="copyN2sYaml">复制策略文件</button>
+          <button class="btn n2s-mini" v-if="n2sYamlText" @click="downloadN2sYaml">下载策略文件</button>
+          <button class="icon-btn" v-if="n2sDetail" @click="closeN2sDetail" title="关闭回看">
+            <svg viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg>
+          </button>
+        </h3>
+
+        <!-- 策略解读卡(R2):先回答"系统听懂了没",再谈结果;成功/失败态都置顶 -->
+        <div class="n2s-card" v-if="n2sCard">
+          <div class="n2s-card-head">我理解到的策略
+            <button class="btn btn-link n2s-card-edit" v-if="!n2sEditing && !n2sActive"
+                    @click="n2sStartEdit" title="理解有偏差?改一下规则原话,重新翻译并回测">改一下</button>
+          </div>
+          <div class="n2s-card-row">
+            <span class="n2s-card-k">标的</span><b>{{n2sCard.symbol || "(未识别)"}}</b>
+            <template v-if="n2sCard.window">
+              <span class="n2s-card-k n2s-card-k2">区间</span><span>{{n2sCard.window}}</span>
+            </template>
+          </div>
+          <template v-if="!n2sEditing">
+            <div class="n2s-card-rule" v-for="(r,i) in n2sCard.rules" :key="i">
+              <span class="n2s-card-kind">{{r.label}}</span>
+              <span class="n2s-card-text">{{r.text}}</span>
+              <span class="n2s-card-inferred" v-if="r.inferred" title="你的原话没有明说,系统按常见惯例补充(可忽略或改说法)">系统按惯例补充</span>
+            </div>
+          </template>
+          <template v-else>
+            <div class="n2s-card-edit-hint">直接修改下面的规则文字(标的和区间请在「设置 → 持仓/通用」里改,这里只改买卖规则);保存后从规则翻译开始重新跑,不会重复解析你的原话。</div>
+            <div class="n2s-card-rule" v-for="(r,i) in n2sEditing" :key="'e'+i">
+              <span class="n2s-card-kind">{{r.label}}</span>
+              <input class="n2s-card-input" v-model="r.text" :placeholder="'规则原话,如:收盘突破20日高点全仓买入'">
+              <button class="btn btn-link n2s-card-del" @click="n2sEditDel(i)" title="删除这条规则">删</button>
+            </div>
+            <div class="n2s-card-edit-actions">
+              <button class="btn btn-sm" @click="n2sEditAdd">加一条规则</button>
+              <button class="btn btn-sm btn-primary" :disabled="n2sBusy" @click="n2sSaveEdit">保存并重跑</button>
+              <button class="btn btn-sm btn-ghost" @click="n2sCancelEdit">取消</button>
+            </div>
+          </template>
+        </div>
+
+        <!-- READY:指标(+R4 基准对照) + 净值叠线 + 报告 + 翻译对照(R3 默认展示) + YAML 高级折叠 -->
+        <template v-if="n2sResult.exit_status==='READY'">
+          <div class="n2s-metrics">
+            <div class="n2s-metric"><span class="dim">总收益</span><b :class="pxCls(n2sResult.metrics.total_return_pct)">{{n2sMetric(n2sResult.metrics.total_return_pct,'%')}}</b></div>
+            <div class="n2s-metric"><span class="dim">最大回撤</span><b class="down">{{n2sMetric(n2sResult.metrics.max_drawdown_pct,'%')}}</b></div>
+            <div class="n2s-metric" v-if="n2sBench"><span class="dim">同期买入持有</span><b :class="pxCls(n2sBench.total_return_pct)">{{n2sMetric(n2sBench.total_return_pct,'%')}}</b></div>
+            <div class="n2s-metric" v-if="n2sBench && n2sBench.excess_return_pct!=null"><span class="dim">超额收益</span><b :class="pxCls(n2sBench.excess_return_pct)">{{n2sMetric(n2sBench.excess_return_pct,'%')}}</b></div>
+            <div class="n2s-metric"><span class="dim">交易次数</span><b>{{n2sMetric(n2sResult.metrics.trade_count,'')}}</b></div>
+            <div class="n2s-metric"><span class="dim">大模型调用</span><b>{{n2sMetric(n2sResult.llm_calls,'')}} 次</b></div>
+            <div class="n2s-metric"><span class="dim">修复轮/步</span><b>{{n2sResult.repair_rounds||0}}/{{n2sResult.repair_steps||0}}</b></div>
+          </div>
+          <!-- R4:净值曲线叠基准线(同期同标的买入持有,首日开盘入场+双边费用;口径悬停图例可见) -->
+          <div class="n2s-curve-wrap" v-if="n2sBench && n2sBench.curve">
+            <div class="n2s-curve-head">净值对比 <span class="n2s-map-sub">策略 vs 同期同标的买入持有(基准含双边费用)</span></div>
+            <div ref="n2sCurveEl" class="n2s-curve"></div>
+            <div class="n2s-fit-hint">样本内对比:策略与基准基于同一段历史,参数不保证未来同样有效<span v-if="(n2sResult.metrics.trade_count||0)<10">;交易次数较少,统计参考有限</span></div>
+          </div>
+          <div class="shot" v-if="n2sResult.report" v-html="mdToHtml(n2sResult.report)"></div>
+          <!-- R3:翻译对照=semantic_map 白话面(YAML 是机器事实源,不作为展示面) -->
+          <div class="n2s-map" v-if="n2sMapRows.length">
+            <div class="n2s-map-head">翻译对照 <span class="n2s-map-sub">你的每条规则如何被执行 · 按触发优先级排列</span></div>
+            <div class="n2s-map-row" v-for="(m,i) in n2sMapRows" :key="'m'+i">
+              <div class="n2s-map-src">
+                <span class="n2s-card-kind">{{n2sKindLabel(m.kind)}}</span>
+                <span class="n2s-map-text">{{m.text || "(未对应到原话)"}}</span>
+                <span class="n2s-card-inferred" v-if="m.inferred">系统按惯例补充</span>
+              </div>
+              <div class="n2s-map-impl" v-if="m.impl">
+                <span class="n2s-map-arrow">→</span><span>{{m.impl}}</span>
+                <span class="n2s-map-act" v-if="m.action">{{m.action}}</span>
+              </div>
+              <div class="n2s-map-impl dim" v-else><span class="n2s-map-arrow">→</span>未映射到执行条件</div>
+            </div>
+          </div>
+          <!-- R3:YAML 保留生成与导出;默认收起,高级面可展开 -->
+          <div class="n2s-yaml-adv" v-if="n2sYamlText">
+            <span class="n2s-detail" @click="n2sYamlOpen=!n2sYamlOpen">
+              {{n2sYamlOpen ? "▲ 收起策略文件" : "▼ 高级:策略文件(可直接用命令行工具回测)"}}
+            </span>
+            <pre class="n2s-yaml" v-if="n2sYamlOpen">{{n2sYamlText}}</pre>
+          </div>
+        </template>
+
+        <!-- UNSUPPORTED:逐条不可表达 + 最近似方案 -->
+        <template v-else-if="n2sResult.exit_status==='UNSUPPORTED'">
+          <div class="n2s-unsup" v-for="(u,i) in (n2sResult.unsupported||[])" :key="i">
+            <div><b>这句表达不了:</b>{{u.text}}</div>
+            <div class="dim" v-if="u.reason">原因:{{u.reason}}</div>
+            <div class="dim" v-if="u.nearest_alternative">最接近的可行写法:{{u.nearest_alternative}}</div>
+          </div>
+          <div v-if="!(n2sResult.unsupported||[]).length" class="dim">{{n2sResult.reason || n2sResult.error || '这句话超出了系统能表达的范围,已明确拒绝(不做猜测、不擅自近似)'}}</div>
+        </template>
+
+        <!-- FAILED / EXHAUSTED:白话解释 + 错误列表(技术细节折叠) -->
+        <template v-else-if="n2sResult.exit_status==='FAILED' || n2sResult.exit_status==='EXHAUSTED'">
+          <div class="n2s-lead">系统已尽力自动修正,仍未完成。可以试试:
+            把描述改得更简单,或把一句话拆成两三条分开表达。</div>
+          <div class="n2s-err" v-for="(e,i) in (n2sResult.errors||[]).slice(0,6)" :key="i">
+            <div class="n2s-err-plain">{{n2sErrPlain(e).text}}</div>
+            <div class="n2s-err-detail" v-if="n2sErrPlain(e).detail">{{n2sErrPlain(e).detail}}</div>
+          </div>
+          <div class="n2s-detail" v-if="n2sResult.reason"
+               @click="n2sTechOpen=!n2sTechOpen">{{n2sTechOpen ? "▲ 收起技术日志" : "▼ 技术日志(排查用)"}}</div>
+          <pre class="n2s-detail-text" v-if="n2sTechOpen && n2sResult.reason">{{n2sResult.reason}}</pre>
+        </template>
+
+        <!-- NEEDS_ASK:会话已挂起(服务重启/取消导致):白话渲染 -->
+        <template v-else-if="n2sResult.exit_status==='NEEDS_ASK'">
+          <div class="dim">会话已挂起,进度已保存。程序重启后的恢复将在后续版本提供:请点「新的一轮」重新发起;命令行工具可用 --resume 续跑。</div>
+          <div class="n2s-ask-item" v-for="(q,i) in (n2sResult.questions||[])" :key="i">
+            <div class="n2s-explain" v-if="q.plain">{{q.plain.explain}}</div>
+            <div class="n2s-q">{{q.plain ? q.plain.text : q.text}}</div>
+          </div>
+        </template>
+      </div>
+
+      <!-- 空状态 -->
+      <div class="card" v-if="!n2sJob && !n2sResult && !n2sBatch">
+        <h3>运行面板</h3>
+        <div class="empty">
+          <svg class="e-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 19h16M6 16v-5m6 5V8m6 8v-3" stroke-linecap="round"/></svg>
+          <div class="e-t">还没有运行</div>
+          <div class="e-h">在左侧输入一句自然语言策略,点「生成并回测」。三种结果:交付策略文件 / 追问你补关键信息 / 表达不了会明说。</div>
+        </div>
+      </div>
+
+      <!-- 接到盘中 · 确认层(D5:这是披露入口,不是审批入口——系统不评价策略好坏,
+           只把「规则 + 回测成什么样 + 没建模什么」摊开,由用户自己确认) -->
+      <div class="set-modal" v-if="n2sConnect" @click.self="closeN2sConnect">
+        <div class="st-box">
+          <div class="st-head">
+            <h3>接到盘中</h3>
+            <button class="set-x" @click="closeN2sConnect" title="关闭">
+              <svg viewBox="0 0 16 16" width="14" height="14"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+          <div class="st-body">
+            <div class="dim" v-if="n2sConnectLoading">正在读取这次运行的策略…</div>
+            <div class="error" v-else-if="n2sConnectError">{{n2sConnectError}}</div>
+            <template v-else-if="n2sConnectInfo">
+              <div class="st-lead">
+                接入盘中后，仅本标的按以下规则判断是否触发，其他标的仍按系统内置策略建议
+              </div>
+              <div class="st-blk">
+                <div class="st-blk-h">标的</div>
+                <div class="st-blk-b">{{n2sConnectInfo.symbol || '(未识别)'}}
+                  <span class="dim" v-if="n2sConnectInfo.window"> · {{n2sConnectInfo.window}}</span></div>
+              </div>
+              <div class="st-blk" v-if="(n2sConnectInfo.rules||[]).length">
+                <div class="st-blk-h">你写的规则</div>
+                <div class="st-blk-b">
+                  <div class="st-rule" v-for="(r,i) in n2sConnectInfo.rules" :key="i">
+                    <span class="n2s-card-kind">{{r.kind}}</span>
+                    <span>{{r.text}}</span>
+                    <span class="n2s-card-inferred" v-if="r.inferred">系统按惯例补充</span>
+                  </div>
+                </div>
+              </div>
+              <div class="st-blk" v-if="stHasMetrics">
+                <div class="st-blk-h">这段历史里的回测结果</div>
+                <div class="st-blk-b">
+                  <div class="st-metrics">
+                    <div class="st-metric"><span class="dim">总收益</span><b :class="pxCls(n2sConnectInfo.metrics.total_return_pct)">{{n2sMetric(n2sConnectInfo.metrics.total_return_pct,'%')}}</b></div>
+                    <div class="st-metric"><span class="dim">最大回撤</span><b class="down">{{n2sMetric(n2sConnectInfo.metrics.max_drawdown_pct,'%')}}</b></div>
+                    <div class="st-metric" v-if="n2sConnectInfo.metrics.excess_return_pct!=null"><span class="dim">同期买入持有超额</span><b :class="pxCls(n2sConnectInfo.metrics.excess_return_pct)">{{n2sMetric(n2sConnectInfo.metrics.excess_return_pct,'%')}}</b></div>
+                    <div class="st-metric"><span class="dim">交易次数</span><b>{{n2sMetric(n2sConnectInfo.metrics.trade_count,'')}}</b></div>
+                  </div>
+                  <div class="st-note" v-if="(n2sConnectInfo.metrics.trade_count||0)<10">交易次数较少，统计参考有限</div>
+                </div>
+              </div>
+              <div class="st-blk">
+                <div class="st-blk-h">要知道的几件事</div>
+                <div class="st-blk-b">
+                  <div class="st-note" v-for="(d,i) in n2sConnectInfo.disclosures" :key="i">{{d}}</div>
+                  <div class="st-note">提示基于「收盘价判定、次日开盘执行」的规则；盘中无法判定时会明确提示，不做猜测</div>
+                  <div class="st-note">系统只按你写的规则判断，不修改规则内容</div>
+                  <div class="st-note">断开后恢复为系统内置建议，不影响历史记录</div>
+                </div>
+              </div>
+              <label class="st-ack">
+                <input type="checkbox" v-model="n2sConnectAck">
+                <span>我看过上面的回测结果和注意事项，仍然要按这个策略操作</span>
+              </label>
+              <div class="error" v-if="n2sConnectMsg">{{n2sConnectMsg}}</div>
+            </template>
+          </div>
+          <div class="st-foot" v-if="n2sConnectInfo">
+            <button class="btn" @click="closeN2sConnect">取消</button>
+            <button class="btn btn-primary" :disabled="!n2sConnectAck || n2sConnectBusy"
+                    @click="confirmN2sConnect">确认接入</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ===== 设置弹窗(Modal)::居中 · 半透明遮罩 · 左侧垂直导航 + 右侧内容区 =====
+       三种关闭方式:X 按钮 / 点击遮罩 / 按 Esc。风格与全局暗色一致。 -->
+  <div class="set-modal" v-if="settingsOpen" @click.self="closeSettings">
+    <div class="set-box" role="dialog" aria-modal="true" aria-labelledby="setTitle">
+      <div class="set-head">
+        <div class="set-tt">
+          <h3 id="setTitle">设置</h3>
+          <span class="dim" style="font-size:11px;font-weight:400">模型 · 持仓 · 通用</span>
+        </div>
+        <button class="set-x" @click="closeSettings" title="关闭 (Esc)" aria-label="关闭设置">✕</button>
+      </div>
+      <div class="set-body">
+        <nav class="set-nav">
+          <button v-for="s in settingsNav" :key="s.key"
+                  :class="{on: settingsPane===s.key}"
+                  @click="settingsPane=s.key">{{s.label}}</button>
+        </nav>
+        <div class="set-pane">
+          <div v-if="settingsMsg" class="set-msg">
+            <span>{{settingsMsg}}</span>
+            <span class="set-msg-x" @click="settingsMsg=''" aria-label="关闭提示">✕</span>
+          </div>
+
+          <!-- ① 模型(LLM 配置 + API Key,Web 表单可编辑,保存即生效) -->
+          <div v-if="settingsPane==='model'" class="set-content">
+            <div class="set-intro">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+              <span>列表内模型按<b>尝试顺序</b>自动切换——配额用尽/失败会自动试下一个,排在最前的优先级最高,可用拖拽手柄调整顺序。列表数量不设限,可随时添加/删除。</span>
+            </div>
+
+            <!-- ①-1 模型列表(卡片 + 拖拽排序 + 编辑/删除/测试连接) -->
+            <div class="set-sec">
+              <div class="set-card-head">
+                <h3>模型列表 <span class="dim">{{llmProfiles.length}} 条 · 按顺序尝试 · 保存即生效</span></h3>
+                <div class="set-card-ops">
+                  <button class="btn mini" @click="addModel" :disabled="llmSaving || !!editingUid">＋ 添加模型</button>
+                </div>
+              </div>
+              <div v-if="llmError" class="error" style="padding:6px 0">{{llmError}}</div>
+              <div v-if="llmSavedAt" class="ok-line">✓ {{llmSavedAt}}</div>
+
+              <div v-if="llmProfiles.length" class="model-list">
+                <div v-for="p in llmListShown" :key="p.uid"
+                     class="model-item"
+                     :class="{ 'row-editing': editingUid===p.uid, 'drag-over': dragOverUid===p.uid }"
+                     @dragover.prevent="dragOver(p)" @dragleave="dragLeave(p)" @drop.prevent="dropOn(p)">
+                  <div class="mi-head">
+                    <span class="drag-handle" draggable="true" title="拖拽调整顺序"
+                          @dragstart="dragStart(p, $event)" @dragend="dragEnd">⠿</span>
+                    <span class="mi-name">{{p.provider}}</span>
+                    <span class="mi-model">{{p.model || '新模型'}}</span>
+                    <span v-if="p.base_url" class="mi-url" :title="baseUrlTitle(p)">{{p.base_url}}</span>
+                    <span v-else class="mi-url def" :title="baseUrlTitle(p)">默认 · {{ defaultUrlOf(p.provider) || '内置地址' }}</span>
+                    <span class="mi-sp"></span>
+                    <span v-if="p.testState==='fail'" class="status st-hit" title="最近一次测试连接失败">已失效</span>
+                    <span v-else-if="p.has_key" class="status st-ok">已配置</span>
+                    <span v-else class="status st-no">未配置</span>
+                  </div>
+                  <div v-if="editingUid!==p.uid" class="mi-ops">
+                    <button class="btn mini" @click="testModel(p)" :disabled="llmTesting[p.uid]">{{llmTesting[p.uid] ? '测试中…' : '测试连接'}}</button>
+                    <button class="btn mini" @click="editModel(p)" :disabled="!!editingUid && editingUid!==p.uid">编辑</button>
+                    <button class="btn mini del" @click="delModel(p)">删除</button>
+                    <span v-if="llmTestMsg[p.uid] && !llmTesting[p.uid]" class="mi-msg"
+                          :class="llmTestMsg[p.uid].ok ? 't-ok-line' : 't-err-line'">{{llmTestMsg[p.uid].text}}</span>
+                  </div>
+
+                  <!-- 卡片内展开的编辑表单(新增/编辑共用) -->
+                  <div v-if="editingUid===p.uid" class="mi-edit">
+                    <div class="edit-grid">
+                      <label>服务商
+                        <select v-model="editingRow.provider">
+                          <option value="zhipu">zhipu(智谱)</option>
+                          <option value="siliconflow">siliconflow(硅基流动)</option>
+                          <option value="openrouter">openrouter</option>
+                          <option value="custom">自定义 custom</option>
+                        </select>
+                      </label>
+                      <label>模型名称
+                        <input ref="editModelInput" v-model="editingRow.model" placeholder="如 glm-4-flash-250414 / deepseek-chat">
+                      </label>
+                      <label v-if="editingRow.provider==='custom'">服务商名称
+                        <input v-model="editingRow.providerName" placeholder="如 deepseek / moonshot">
+                        <span class="sub-hint">显示在模型列表和密钥卡片上,建议填服务商官方名</span>
+                      </label>
+                      <label v-if="editingRow.provider==='custom'" class="span2">Base URL
+                        <input v-model="editingRow.base_url" placeholder="https://api.deepseek.com/v1">
+                        <span class="sub-hint">OpenAI 兼容根地址即可,自动补 /chat/completions(填完整端点也兼容)</span>
+                      </label>
+                      <label v-else class="span2">Base URL
+                        <input v-model="editingRow.base_url" :placeholder="defaultUrlOf(editingRow.provider) || 'https://…/chat/completions'">
+                        <span class="sub-hint">留空 = 使用该服务商默认地址</span>
+                      </label>
+                      <label>API Key
+                        <span class="pw-wrap">
+                          <input :type="editingRow.keyVisible ? 'text' : 'password'" v-model="editingRow.key"
+                                 autocomplete="new-password"
+                                 :placeholder="editingRow.hasKey ? '已配置(留空保持不变)' : '输入 API Key'">
+                          <button type="button" class="eye-btn" @click="editingRow.keyVisible=!editingRow.keyVisible"
+                                  :title="editingRow.keyVisible ? '隐藏' : '显示'">
+                            <svg v-if="!editingRow.keyVisible" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                            <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                          </button>
+                        </span>
+                      </label>
+                      <div class="edit-ops span2">
+                        <span v-if="testMsg" :class="testMsg.ok ? 't-ok-line' : 't-err-line'">{{testMsg.text}}</span>
+                        <button class="btn" @click="testRowForm" :disabled="testLoading">测试连接</button>
+                        <button class="btn primary" @click="saveRow">保存</button>
+                        <button class="btn" @click="cancelEdit">取消</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div v-else class="set-empty">暂无模型——点击上方「＋ 添加模型」开始配置</div>
+              <div v-if="llmListFoldable" class="llm-fold-row">
+                <button class="btn mini" @click="llmListExpanded=!llmListExpanded">
+                  {{ llmListExpanded ? '收起' : ('展开全部 ' + llmProfiles.length + ' 条(还有 ' + llmListHiddenCount + ' 条)') }}
+                </button>
+              </div>
+              <div class="set-footnote">
+                列表顺序 = 尝试顺序,拖动 ⠿ 调整;保存/删除/排序即时写盘生效。
+                「测试连接」仅发送一个最小请求验证 Key 有效性,不保存任何内容。
+              </div>
+            </div>
+
+            <!-- ①-2 模型密钥(脱敏展示 + 密文输入覆盖,卡片式布局) -->
+            <div class="set-sec">
+              <div class="set-card-head">
+                <h3>模型密钥 <span class="dim">留空输入框不修改</span></h3>
+                <div class="set-card-ops">
+                  <button class="btn" @click="saveKeys" :disabled="llmSaving">{{llmSaving ? '保存中…' : '保存 Key'}}</button>
+                </div>
+              </div>
+              <div v-if="llmKeys.length" class="key-cards">
+                <div v-for="k in llmKeys" :key="k.provider" class="key-card">
+                  <div class="kc-left">
+                    <span class="kc-name">{{k.provider}}</span>
+                    <span v-if="k.set && k.plain" class="key-plain" :title="'点击眼睛可隐藏'">{{k.plain}}</span>
+                    <span v-else-if="k.set" class="key-mask">{{k.masked}}</span>
+                    <span v-else class="dim">未配置</span>
+                    <button v-if="k.set && !k.plain" type="button" class="eye-btn" title="查看完整 Key" @click="peekKey(k)">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                    <button v-else-if="k.set && k.plain" type="button" class="eye-btn" title="隐藏" @click="hideKey(k)">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                    </button>
+                    <button v-if="k.set" type="button" class="eye-btn del-key" title="删除此密钥" @click="delKey(k)">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+                    </button>
+                  </div>
+                  <div class="kc-right">
+                    <span class="pw-wrap">
+                      <input :type="k.visible ? 'text' : 'password'" v-model="k.input" autocomplete="new-password"
+                             :placeholder="k.set ? '留空则不修改' : '输入新 Key'">
+                      <button type="button" class="eye-btn" @click="k.visible=!k.visible" :title="k.visible ? '隐藏' : '显示'">
+                        <svg v-if="!k.visible" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                        <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                      </button>
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div v-else class="set-empty">模型列表为空——添加模型并「保存配置」后,其服务商的密钥会出现在这里。</div>
+              <div class="set-footnote">
+                已保存的 Key 以脱敏形式展示(仅首尾 4 位);Key 与模型配置仅保存在本机。
+              </div>
+            </div>
+
+            <!-- ①-3 数据源密钥(同花顺等行情数据源,盘前消息/板块异动依赖) -->
+            <div class="set-sec">
+              <div class="set-card-head">
+                <h3>数据源密钥 <span class="dim">留空输入框不修改</span></h3>
+                <div class="set-card-ops">
+                  <button class="btn" @click="saveDatasourceKeys" :disabled="dsSaving">{{dsSaving ? '保存中…' : '保存'}}</button>
+                </div>
+              </div>
+              <div v-if="dsKeys.length" class="key-cards">
+                <div v-for="k in dsKeys" :key="k.source" class="key-card">
+                  <div class="kc-left">
+                    <span class="kc-name">{{dsName(k.source)}}</span>
+                    <span v-if="k.set && k.plain" class="key-plain" :title="'点击眼睛可隐藏'">{{k.plain}}</span>
+                    <span v-else-if="k.set" class="key-mask">{{k.masked}}</span>
+                    <span v-else class="dim">未配置</span>
+                    <button v-if="k.set && !k.plain" type="button" class="eye-btn" title="查看完整 Key" @click="peekDsKey(k)">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                    <button v-else-if="k.set && k.plain" type="button" class="eye-btn" title="隐藏" @click="hideDsKey(k)">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                    </button>
+                    <button v-if="k.set" type="button" class="eye-btn del-key" title="删除此密钥" @click="delDsKey(k)">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+                    </button>
+                  </div>
+                  <div class="kc-right">
+                    <span class="pw-wrap">
+                      <input :type="k.visible ? 'text' : 'password'" v-model="k.input" autocomplete="new-password"
+                             :placeholder="k.set ? '留空则不修改' : '输入数据源 API Key'">
+                      <button type="button" class="eye-btn" @click="k.visible=!k.visible" :title="k.visible ? '隐藏' : '显示'">
+                        <svg v-if="!k.visible" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                        <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                      </button>
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div class="set-footnote">
+                行情与指数用免费公开数据(腾讯),不配 Key 也能正常盯盘;同花顺 Key 用于盘前板块异动、热榜等增强数据,没填的话这些内容会自动隐藏,不影响其他功能。
+                <span v-if="dsSavedAt" class="status st-ok" style="margin-left:6px">{{dsSavedAt}}</span>
+              </div>
+            </div>
+
+            <!-- ①-4 高级配置(仅限开发者 · 安全提示) -->
+            <div class="set-sec">
+              <div class="set-card-head">
+                <h3>高级配置 <span class="dim">仅限开发者</span></h3>
+                <div class="set-card-ops">
+                  <button class="btn mini" @click="advOpen=!advOpen">{{advOpen ? '收起' : '展开'}}</button>
+                </div>
+              </div>
+              <div v-if="advOpen" class="adv-body">
+                <div class="adv-note">出于安全考虑,网页端不支持直接读取或修改本地配置文件。</div>
+                <div class="adv-path-row">
+                  <code class="adv-path">config/settings.local.yaml</code>
+                  <button class="btn mini" @click="copyPath('config/settings.local.yaml')">复制路径</button>
+                </div>
+                <div class="adv-path-row">
+                  <code class="adv-path">config/settings.yaml</code>
+                  <button class="btn mini" @click="copyPath('config/settings.yaml')">复制路径</button>
+                </div>
+                <div v-if="advMsg" class="adv-msg">{{advMsg}}</div>
+                <div class="adv-note">修改文件后,请刷新页面或重启应用以生效。</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ② 持仓(持仓卡管理 + 账户管理) -->
+          <div v-if="settingsPane==='holdings'" class="set-content">
+            <div class="set-sec">
+              <div class="set-card-head">
+                <h3>持仓卡 <span class="dim">{{holdings.length}} 只 · 联动自选股池</span></h3>
+              </div>
+              <table class="flat-tbl">
+                <thead><tr><th>代码</th><th>成本</th><th>数量(股)</th><th>状态</th><th style="width:36px"></th></tr></thead>
+                <tbody>
+                  <tr v-for="h in holdings" :key="h.symbol">
+                    <td class="nm">{{h.name}} {{h.symbol}}</td>
+                    <td>{{fmtPrice3(h.cost)}}</td>
+                    <td>{{h.quantity}}</td>
+                    <td>{{h.status}}</td>
+                    <td><button class="btn mini del" @click="delHolding(h.symbol)">✕</button></td>
+                  </tr>
+                  <tr v-if="!holdings.length"><td colspan="5" class="dim">暂无持仓,下方添加</td></tr>
+                </tbody>
+              </table>
+              <div class="form-grid" style="margin-top:12px">
+                <div class="fld"><label>代码</label><input class="ctl" v-model="holdForm.symbol" placeholder="如 512480"></div>
+                <div class="fld"><label>成本</label><input class="ctl" type="number" step="0.001" v-model="holdForm.cost" placeholder="0.000"></div>
+                <div class="fld"><label>数量(股)</label><input class="ctl" type="number" v-model="holdForm.quantity" placeholder="0"></div>
+                <div class="fld"><label>状态</label><select class="ctl" v-model="holdForm.status"><option>持仓</option><option>锚点</option><option>观察</option></select></div>
+              </div>
+              <div style="margin-top:12px"><button class="btn primary" @click="addHolding">＋ 添加持仓</button></div>
+              <div class="set-footnote">新增持仓自动加入自选股池;自选池中的持仓标的不允许删除。</div>
+            </div>
+
+            <div class="set-sec">
+              <div class="set-card-head">
+                <h3>账户 <span class="dim">持仓上下文 · 可选</span></h3>
+              </div>
+              <div class="form-grid">
+                <div class="fld"><label>总资金</label><input class="ctl" type="number" v-model="account.total_capital" placeholder="如 25000" @input="acctSaved=''"></div>
+                <div class="fld"><label>现金余额</label><input class="ctl" type="number" v-model="account.cash" placeholder="如 15000" @input="acctSaved=''"></div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;margin-top:12px">
+                <button class="btn" @click="saveAccount" :disabled="acctSaving">{{acctSaving ? '保存中…' : '保存'}}</button>
+                <span v-if="acctSaved" class="status st-ok">{{acctSaved}}</span>
+              </div>
+              <div class="set-footnote">总资金 / 现金余额会作为持仓参考信息带入盘中快照的持仓上下文;不填不影响其他功能。</div>
+            </div>
+          </div>
+
+          <!-- ③ 通用(刷新间隔等) -->
+          <div v-if="settingsPane==='general'" class="set-content">
+            <div class="set-sec">
+              <div class="set-card-head">
+                <h3>刷新间隔 <span class="dim">行情页轮询</span></h3>
+              </div>
+              <div class="fld" style="max-width:220px">
+                <label>间隔秒数</label>
+                <input class="ctl" type="number" min="1" max="3600" step="1" v-model.number="refreshSec" @input="refreshSaved=''">
+                <span class="hint">行情每过这段时间自动刷新一次</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;margin-top:12px">
+                <button class="btn" @click="saveRefreshConfig" :disabled="refreshSaving">{{refreshSaving ? '保存中…' : '保存'}}</button>
+                <span v-if="refreshSaved" class="status st-ok">{{refreshSaved}}</span>
+              </div>
+              <div class="set-footnote">
+                指数与自选股列表的自动刷新间隔(秒)。建议 5 秒以上;标的多或行情卡顿时请调大。
+              </div>
+            </div>
+            <!-- 托盘面板(悬浮窗)偏好 -->
+            <div class="set-sec">
+              <div class="set-card-head">
+                <h3>托盘面板 <span class="dim">桌面悬浮窗</span></h3>
+              </div>
+              <label class="fld" style="display:flex;align-items:center;gap:8px;max-width:420px">
+                <input type="checkbox" v-model="panelStartHidden" @change="savePanelStartHidden"> 启动时不弹出悬浮窗
+              </label>
+              <label class="fld" style="display:flex;align-items:center;gap:8px;max-width:420px;margin-top:8px">
+                <input type="checkbox" v-model="autoStart" @change="saveAutoStart"> 开机自动运行
+              </label>
+              <div class="set-footnote">
+                「开机自动运行」= 电脑开机后 TickerView 在后台自动运行(托盘可见,悬浮窗按上一项设置弹出或隐藏),需重启电脑生效;
+                「启动时不弹出悬浮窗」= 运行时只留托盘图标,右键托盘可随时唤出,重启 TickerView 后生效。
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== 悬浮面板(里程碑7)::自选股池唯一真源 · 持仓高亮 · 标记/涨跌/换手/量/额可选 · 宽度自适应 =====
+       v-if=floatMode:仅桌面分身(?float=1)渲染这张卡;浏览器整页(/)不再出现,全局唯一悬浮面板。 -->
+  <div class="float" id="floatPanel" v-if="floatMode" :style="{width: floatWidth + 'px'}">
+    <div class="f-head">
+      <span class="f-t">TickerView</span>
+      <span class="dim f-sub">自选股 · {{floatShown}}/{{watchlist.length}}</span>
+      <span class="dim f-time" v-if="floatUpdated">{{floatUpdated}}</span>
+      <button v-if="floatMode" class="f-x" @click="floatHide" title="隐藏到托盘">✕</button>
+    </div>
+    <div class="f-body">
+      <div v-if="!watchlist.length" class="f-empty">
+        自选股池为空——先在左侧「自选股」添加标的。
+      </div>
+      <div v-for="w in floatRows" :key="w.symbol" class="frow"
+           :class="{sel: w.symbol===current, held: !!holdingOf(w.symbol), 'dim-row': !markerOf(w.symbol)}"
+           @click="select(w.symbol)">
+        <span class="f-hold"><span v-if="holdingOf(w.symbol)" class="tag t-hold" title="持仓">持</span></span>
+        <span class="nm" :title="w.name">{{shortName(w.name)}}</span>
+        <span class="px" :class="pxCls(snapChg(w.snapshot))">{{fmtQuote(w.snapshot)}}</span>
+        <span v-if="floatCols.chg" class="chg" :class="pxCls(snapChg(w.snapshot))">{{pct(snapChg(w.snapshot))}}</span>
+        <span v-if="floatCols.turn" class="turn">{{volRatio(w.snapshot)}}</span>
+        <span v-if="floatCols.vol" class="vol">{{fmtSnapVol(w.snapshot)}}</span>
+        <span v-if="floatCols.amt" class="amt">{{fmtSnapAmt(w.snapshot)}}</span>
+        <span v-if="floatCols.marker" class="mkcell">
+          <span v-if="markerOf(w.symbol)" class="concl"
+                :class="markerCls(w.symbol)" :title="markerTitle(w.symbol)">{{markerWord(w.symbol)}}</span>
+          <span v-else class="mk-none" title="未生成盘中快照">—</span>
+        </span>
+        <span v-if="refreshCode===w.symbol" class="spinner" title="生成中">⋯</span>
+        <button v-if="floatCols.marker" class="icon-btn f-ref" title="单只生成盘中快照"
+                @click.stop="genFloatSnapshot(w.symbol)">⟳</button>
+      </div>
+    </div>
+    <div class="f-foot foot-scroll">
+      <label class="f-toggle">
+        <input type="checkbox" v-model="floatOnlyHeld"> 仅持仓
+      </label>
+      <span class="f-flex"></span>
+      <button v-for="c in floatColDefs" :key="c.key"
+              class="f-col" :class="{on: floatCols[c.key]}"
+              @click="toggleFloatCol(c.key)">{{c.label}}</button>
+    </div>
+  </div>
+
+  <!-- 三个全宽视图已随 v3.3 下线移除(入口按钮与后端接口同批删除) -->
+</div>
+
+<!-- 事件簇行的组件模板(精选区与全量列表共用一份,改一处即两处生效)。
+     信息流化(2026-10-01):无卡片底色,标题白/正文灰,正文默认截断,
+     星级/理由/判定理由收进「AI」徽标 —— 渐进式披露。 -->
+<script type="text/x-template" id="ev-row-tpl">
+  <div class="ev-cluster" :class="{compact: dense}">
+    <div class="ev-meta">
+      <span>{{evImpactTag(e)}}</span>
+      <span class="ev-time">{{shortTime(e.time)}}</span>
+      <span class="tag" :class="evSevCls(e)" :title="'程度:' + evSevTag(e)">{{evSevTag(e)}}</span>
+      <b class="ev-type">{{e.event_type_cn}}</b>
+      <span v-if="actorText(e)" class="ev-actor"
+            :title="'主体ID:' + (e.actor_id || 'unknown')">{{actorText(e)}}</span>
+      <span v-if="e.source" class="ev-src">{{e.source}}</span>
+      <span v-if="e.cross > 1" class="ev-src">×{{e.cross}}源</span>
+      <span v-if="e.status === 'pending_arbitration'" class="tag t-warn">待仲裁</span>
+      <span v-if="(e.inconsistent && e.inconsistent.length) || (e.uncertain_fields && e.uncertain_fields.length)"
+            class="tag t-warn" :title="uncertainText(e)">存疑</span>
+      <span style="flex:1"></span>
+      <span v-if="e.importance || e.reasoning || e.pick_reason" class="ai-chip"
+            :title="aiTip(e)" @click="toggleAi(e)">AI</span>
+    </div>
+    <div class="ev-title" v-if="titleText(e)">{{titleText(e)}}</div>
+    <!-- ★ 展开按钮必须在**截断盒外**(踩过:放里面会被 line-clamp 一起裁掉,
+         用户看到"…"却没有任何展开入口) -->
+    <div class="ev-body" :class="{open: openBody[e.representative_id]}">{{bodyText(e)}}<span v-if="bodyLong(e) && !openBody[e.representative_id]" class="dim">…</span></div>
+    <button v-if="bodyLong(e) && !openBody[e.representative_id]" class="ev-more"
+            @click="toggleBody(e)">展开全文</button>
+    <button v-if="bodyLong(e) && openBody[e.representative_id]" class="ev-more"
+            @click="toggleBody(e)">收起</button>
+    <div v-if="openAi[e.representative_id]" class="ev-ai">
+      <div v-if="e.importance">重要性 {{'★'.repeat(e.importance)}}{{'☆'.repeat(5 - e.importance)}}<span v-if="e.importance_reason" class="dim"> · {{e.importance_reason}}</span></div>
+      <div v-if="aiTitle(e)">AI 摘要标题:{{aiTitle(e)}}</div>
+      <div v-if="e.reasoning">判定理由:{{e.reasoning}}</div>
+    </div>
+    <div class="ev-fold" v-if="e.n_other" @click="$emit('fold', e)">
+      {{open ? '▾' : '▸'}} 同事件的另外 {{e.n_other}} 条消息
+    </div>
+    <div class="ev-fold-body" v-if="e.n_other && open">
+      <div v-for="(m,j) in e.other_messages" :key="j">
+        <span class="dim">{{m.time}}</span> {{m.text}}
+      </div>
+    </div>
+  </div>
+</script>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

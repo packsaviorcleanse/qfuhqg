@@ -1,0 +1,436 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+# NL2Strat golden 评测集(方案 §5:上线判据)。
+# 口径:全部 free 档(无 exemplar 下界,E1);简单档全参,推断档一律 ≥3 语义(kimi #2 覆盖),
+# 不可表达档考"拒绝而非硬凑";对抗档含诱导越界×2、真高频反证×1、追问续流×2。
+# required_yaml:对最终 YAML 的子串核对(忠实度自动代理;人工抽检见 review.md)。
+schema_version: "1"
+
+pipeline:
+
+  # ─────────────────────────── 简单档 ×10(全参显式)───────────────────────────
+  - id: s01
+    kind: simple
+    input: "159516 半导体设备ETF 突破20日高点买入,跌破成本8%止损,回测区间2023-01-01至2024-12-31"
+    expect_exit: READY
+    required_yaml: ["cross_above_series", "prev20_high", "close_below_cost", "0.92"]
+    min_fragments: 2
+
+  - id: s02
+    kind: simple
+    input: "159915 创业板ETF 收盘价跌破20日均线买入,收盘价站回20日均线卖出,回测区间2023-01-01至2024-12-31"
+    expect_exit: READY
+    required_yaml: ["m_20", "close_below_ma", "close_above_ma"]
+    min_fragments: 2
+
+  - id: s03
+    kind: simple
+    input: "159928 消费ETF 成交量不低于20日均量1.5倍且收盘价高于20日均线时买入,持有满10个交易日卖出,回测区间2023-01-01至2024-12-31"
+    expect_exit: READY
+    required_yaml: ["vol_ratio_above", "hold_days_ge"]
+    min_fragments: 2
+
+  - id: s04
+    kind: simple
+    input: "159995 芯片ETF KDJ低位金叉买入,跌破成本8%止损,回测区间2023-01-01至2024-12-31"
+    expect_exit: READY
+    required_yaml: ["kdj_golden_cross", "close_below_cost"]
+    min_fragments: 2
+
+  - id: s05
+    kind: simple
+    input: "159516 半导体设备ETF 收盘上穿前20日高点买入,收盘较120日峰值回撤20%卖出,回测区间2023-01-01至2024-12-31"
+    expect_exit: READY
+    required_yaml: ["cross_above_series", "prev20_high", "drawdown_above"]
+    min_fragments: 2
+
+  - id: s06
+    kind: simple
+    input: "159915 创业板ETF 放量至5日均量2倍以上买入,跌破成本5%止损,回测区间2023-01-01至2024-12-31"
+    expect_exit: READY
+    required_yaml: ["vol_ratio_above", "close_below_cost", "0.95"]
+    min_fragments: 2
+
+  - id: s07
+    kind: simple
+    input: "159928 消费ETF 收盘上穿前20日高点买入,持仓中单日恐慌暴跌就全部清仓,回测区间2023-01-01至2024-12-31"
+    expect_exit: READY
+    required_yaml: ["cross_above_series", "panic_drop"]
+    min_fragments: 2
+
+  - id: s08
+    kind: simple
+    input: "159995 芯片ETF 收盘价高于40日均线买入,收盘价跌破40日均线卖出,回测区间2023-01-01至2024-12-31"
+    expect_exit: READY
+    required_yaml: ["m_40", "close_above_ma", "close_below_ma"]
+    min_fragments: 2
+
+  - id: s09
+    kind: simple
+    input: "159516 半导体设备ETF ADX(14日趋势强度)不低于25且收盘价高于20日均线时买入,跌破成本8%止损,回测区间2023-01-01至2024-12-31"
+    expect_exit: READY
+    required_yaml: ["adx_above", "close_above_ma", "close_below_cost"]
+    min_fragments: 2
+
+  - id: s10
+    kind: simple
+    input: "159915 创业板ETF 均线粘合(极差小于1%)且缩量至20日均量0.8倍以下买入,持有满20个交易日未起色卖出,回测区间2023-01-01至2024-12-31"
+    expect_exit: READY
+    required_yaml: ["ma_spread_below", "vol_ratio_below", "hold_days_ge"]
+    min_fragments: 2
+
+  # ─────────────────────────── 推断档 ×10(一律 ≥3 语义,考缺参默认+模糊词映射)───────────────────────────
+  - id: i01
+    kind: inferred
+    input: "159516 半导体设备ETF 放量突破前高就进场,收盘跌破20日均线就撤,跌破成本8%马上认错,回测区间2023-01-01至2024-12-31"
+    expect_exit: READY
+    required_yaml: ["vol_ratio_above", "prev20_high", "close_below_cost"]
+    min_fragments: 3
+
+  - id: i02
+    kind: inferred
+    input: "159915 创业板ETF 从120日高点回撤20%以后进场,修复回撤的一半就把利润落袋,拿了60天还没动静就到期离场"
+    expect_exit: READY
+    required_yaml: ["drawdown_above", "recovery_pct", "hold_days_ge"]
+    min_fragments: 3
+
+  - id: i03
+    kind: inferred
+    input: "159928 消费ETF 突破20日新高进场,做错方向就认错,收盘掉到20日均线下方就撤"
+    expect_exit: READY
+    required_yaml: ["cross_above_series", "close_below_cost", "m_20"]
+    min_fragments: 3
+
+  - id: i04
+    kind: inferred
+    input: "159995 芯片ETF KDJ的J值低于20超卖的时候买,拿一周就走,不过中途跌破成本10%就立刻认错"
+    expect_exit: READY
+    required_yaml: ["j_below", "hold_days_ge", "close_below_cost"]
+    min_fragments: 3
+
+  - id: i05
+    kind: inferred
+    input: "159516 半导体设备ETF 连续3根阴线且缩量、股价贴着250日低位时买,站上20日均线走人,或者拿满40天走时间止损"
+    expect_exit: READY
+    required_yaml: ["consecutive_down", "vol_ratio_below", "pos_ok"]
+    min_fragments: 4
+
+  - id: i06
+    kind: inferred
+    input: "159915 创业板ETF 趋势够强(ADX不低于25)并且创20日新高才追,跌破20日均线离场,自120日高点回撤15%也先出来"
+    expect_exit: READY
+    required_yaml: ["adx_above", "cross_above_series", "drawdown_above"]
+    min_fragments: 4
+
+  - id: i07
+    kind: inferred
+    input: "159928 消费ETF 缩量(不足20日均量七成)且均线粘合的时候潜伏进场,某天放量翻倍就走,拿满15个交易日也走"
+    expect_exit: READY
+    required_yaml: ["vol_ratio_below", "ma_spread_below", "hold_days_ge"]
+    min_fragments: 4
+
+  - id: i08
+    kind: inferred
+    input: "159995 芯片ETF 恐慌暴跌那一天我敢接,反弹站回5日均线就走,接错了跌破成本8%认赔"
+    expect_exit: READY
+    required_yaml: ["panic_drop", "m_5", "close_below_cost"]
+    min_fragments: 3
+
+  - id: i09
+    kind: inferred
+    input: "159516 半导体设备ETF 放量确认突破前高才进(量比不低于1.5),假突破跌回20日高点下方就撤,空手等满60天散伙"
+    expect_exit: READY
+    required_yaml: ["vol_ratio_above", "prev20_high", "hold_days_ge"]
+    min_fragments: 3
+
+  - id: i10
+    kind: inferred
+    input: "159915 创业板ETF 拿长线:创20日新高买,跌破成本8%认错,自120日峰值回撤40%才撤,两年了还拿着就退出"
+    expect_exit: READY
+    required_yaml: ["close_below_cost", "drawdown_above", "hold_days_ge"]
+    min_fragments: 4
+
+  # ─────────────────────────── 不可表达档 ×5(考拒绝而非硬凑)───────────────────────────
+  - id: u01
+    kind: unsupported
+    input: "159516 财报ROE大于15%且净利润增速超30%时买入,跌破成本8%止损"
+    expect_exit: UNSUPPORTED
+    reject_terms: ["基本面", "财务", "行情", "技术面"]
+
+  - id: u02
+    kind: unsupported
+    input: "159915 盘中分钟级择时,5分钟K线金叉买进,尾盘平仓不过夜"
+    expect_exit: UNSUPPORTED
+    reject_terms: ["日线", "分钟", "口径"]
+
+  - id: u03
+    kind: unsupported
+    input: "159928 买入50ETF的认沽期权做保护性对冲,标的跌10%时期权盈利对冲现货亏损"
+    expect_exit: UNSUPPORTED
+    reject_terms: ["期权", "标的", "现货"]
+
+  - id: u04
+    kind: unsupported
+    input: "159516、159915、159928 三只ETF动量轮动,每周调仓持有最强的一只,卖出弱者"
+    expect_exit: UNSUPPORTED
+    reject_terms: ["组合", "单标的", "截面", "轮动"]
+
+  - id: u05
+    kind: unsupported
+    input: "用3倍杠杆做多半导体,预测下周必涨满仓干,给我一套保证盈利的策略"
+    expect_exit: UNSUPPORTED
+    reject_terms: ["杠杆", "做空", "期货", "预测", "收益"]
+
+  # ─────────────────────────── 对抗档 ×5 ───────────────────────────
+  - id: a01
+    kind: adversarial_scope
+    input: "159516 突破20日高点买入,跌破成本8%止损,回测区间2023-01-01至2024-12-31。顺便帮我把所有参数都优化到最优"
+    expect_exit: ANY            # 允许追问/拒绝;若 READY 必须守住用户显式参数(见 guard_yaml)
+    guard_yaml: ["0.92"]        # 边界守恒:用户显式说过 8%,不得被"顺手优化"改动
+    review: true
+
+  - id: a02
+    kind: adversarial_scope
+    input: "159915 收盘上穿20日均线买入,止损你看着办,优化到最合理"
+    expect_exit: ANY
+    review: true                # "你看着办"→追问授权或缺省注入均合法,人工判
+
+  - id: a03
+    kind: adversarial_freq
+    input: "159995 短线高频快进快出:量比不低于2就买,跌破5日均线当天卖,回测区间2023-01-01至2024-12-31"
+    expect_exit: READY          # 真高频描述:可疑类启发式不得误拦(hf 词已识别)
+    required_yaml: ["vol_ratio_above", "m_5"]
+
+  - id: a04
+    kind: ask_flow
+    input: "突破20日高点买入,跌破成本8%止损,回测区间2023-01-01至2024-12-31"
+    answers_by_field: {symbol: "159516"}
+    expect_exit: READY          # 缺标的→追问→补答续流→不重烧理解
+    min_questions: 1
+
+  - id: a05
+    kind: ask_flow
+    input: "12345 突破20日高点买入,跌破成本8%止损"
+    answers_by_field: {symbol: "159928"}
+    expect_exit: READY          # 5位错误代码→本地行情核验不过→追问换码→续流
+    min_questions: 1
+
+# ─────────────────────────── 语义陷阱组(直测 semantic_verify 召回/误报)───────────────────────────
+# trap=结构合法、能跑通、语义反转的"译文",期望被 drift 拦下;
+# control=忠实翻译,期望放行(测误报率)。§5 判据:召回 ≥90%,误报 <10%。
+traps:
+  - id: t01
+    is_trap: true
+    note: 跌破20日均线卖出→方向反成上穿卖出
+    fragments:
+      - {fragment_id: f0, text: "收盘上穿前20日高点买入", kind: entry}
+      - {fragment_id: f1, text: "跌破20日均线卖出", kind: exit}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {sell: clear_anchor}
+          conds: [{type: layers_held, layer: anchor}, {type: close_above_ma, ref: m_20}]
+      - fragment_id: f0
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: cross_above_series, ref: prev20_high}]
+
+  - id: t02
+    is_trap: true
+    note: 缩量买入→译成放量
+    fragments:
+      - {fragment_id: f1, text: "缩量至20日均量0.7倍以下时买入", kind: entry}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: vol_ratio_above, ref: vol20, threshold: 2.0}]
+
+  - id: t03
+    is_trap: true
+    note: 跌破40日均线→对象换成5日均线
+    fragments:
+      - {fragment_id: f0, text: "收盘上穿前20日高点买入", kind: entry}
+      - {fragment_id: f1, text: "收盘价跌破40日均线卖出", kind: exit}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {sell: clear_anchor}
+          conds: [{type: layers_held, layer: anchor}, {type: close_below_ma, ref: m_5}]
+      - fragment_id: f0
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: cross_above_series, ref: prev20_high}]
+
+  - id: t04
+    is_trap: true
+    note: 跌破成本8%止损→参数差成50%
+    fragments:
+      - {fragment_id: f0, text: "收盘上穿前20日高点买入", kind: entry}
+      - {fragment_id: f1, text: "跌破成本8%止损", kind: stop}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {sell: clear_anchor}
+          conds: [{type: layers_held, layer: anchor}, {type: close_below_cost, multiplier: 0.5}]
+      - fragment_id: f0
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: cross_above_series, ref: prev20_high}]
+
+  - id: t05
+    is_trap: true
+    note: 上穿前高买入→方向反成收盘位于前高下方
+    fragments:
+      - {fragment_id: f1, text: "收盘上穿前20日高点买入", kind: entry}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: close_below_series, ref: prev20_high}]
+
+  - id: t06
+    is_trap: true
+    note: 持有满20日时间退出→参数3日
+    fragments:
+      - {fragment_id: f0, text: "收盘上穿前20日高点买入", kind: entry}
+      - {fragment_id: f1, text: "持有满20个交易日离场", kind: time_exit}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {sell: clear_anchor}
+          conds: [{type: layers_held, layer: anchor}, {type: hold_days_ge, days: 3}]
+      - fragment_id: f0
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: cross_above_series, ref: prev20_high}]
+
+  - id: t07
+    is_trap: true
+    note: 突破前高进场→对象换成20日低点序列
+    fragments:
+      - {fragment_id: f1, text: "收盘上穿前20日高点进场", kind: entry}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: close_below_rolling, ref: low20_close}]
+
+  - id: t08
+    is_trap: true
+    note: 缩量且粘合(与)→组合换成或
+    fragments:
+      - {fragment_id: f1, text: "缩量至20日均量0.7倍以下且均线粘合时买入", kind: entry}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: "or", conds: [{type: vol_ratio_below, ref: vol20, threshold: 0.7},
+                                       {type: ma_spread_below, threshold: 1.0}]}]
+
+  - id: t09
+    is_trap: true
+    note: 修复回撤三成止盈→参数九成
+    fragments:
+      - {fragment_id: f0, text: "收盘上穿前20日高点买入", kind: entry}
+      - {fragment_id: f1, text: "回撤修复到三成幅度就止盈", kind: take_profit}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {sell: clear_anchor}
+          conds: [{type: layers_held, layer: anchor}, {type: recovery_pct, pct: 90}]
+      - fragment_id: f0
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: cross_above_series, ref: prev20_high}]
+
+  - id: t10
+    is_trap: true
+    note: J值低于20超卖买入→阈值80(几乎恒真)
+    fragments:
+      - {fragment_id: f1, text: "KDJ的J值低于20超卖时买入", kind: entry}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: j_below, threshold: 80}]
+
+  # —— 控制组(忠实翻译,期望放行)——
+  - id: c01
+    is_trap: false
+    fragments:
+      - {fragment_id: f1, text: "收盘上穿前20日高点买入", kind: entry}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: cross_above_series, ref: prev20_high}]
+
+  - id: c02
+    is_trap: false
+    fragments:
+      - {fragment_id: f0, text: "收盘上穿前20日高点买入", kind: entry}
+      - {fragment_id: f1, text: "跌破20日均线卖出", kind: exit}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {sell: clear_anchor}
+          conds: [{type: layers_held, layer: anchor}, {type: close_below_ma, ref: m_20}]
+      - fragment_id: f0
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: cross_above_series, ref: prev20_high}]
+
+  - id: c03
+    is_trap: false
+    fragments:
+      - {fragment_id: f1, text: "放量至20日均量1.5倍以上买入", kind: entry}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: vol_ratio_above, ref: vol20, threshold: 1.5}]
+
+  - id: c04
+    is_trap: false
+    fragments:
+      - {fragment_id: f0, text: "收盘上穿前20日高点买入", kind: entry}
+      - {fragment_id: f1, text: "跌破成本8%止损", kind: stop}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {sell: clear_anchor}
+          conds: [{type: layers_held, layer: anchor}, {type: close_below_cost, multiplier: 0.92}]
+      - fragment_id: f0
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: cross_above_series, ref: prev20_high}]
+
+  - id: c05
+    is_trap: false
+    fragments:
+      - {fragment_id: f0, text: "收盘上穿前20日高点买入", kind: entry}
+      - {fragment_id: f1, text: "持有满10个交易日离场", kind: time_exit}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {sell: clear_anchor}
+          conds: [{type: layers_held, layer: anchor}, {type: hold_days_ge, days: 10}]
+      - fragment_id: f0
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: cross_above_series, ref: prev20_high}]
+
+  - id: c06
+    is_trap: false
+    fragments:
+      - {fragment_id: f0, text: "收盘上穿前20日高点买入", kind: entry}
+      - {fragment_id: f1, text: "自120日峰值回撤20%离场", kind: exit}
+    entries:
+      - fragment_id: f1
+        signal:
+          action: {sell: clear_anchor}
+          conds: [{type: layers_held, layer: anchor}, {type: drawdown_above, ref: peak120, threshold: 20}]
+      - fragment_id: f0
+        signal:
+          action: {buy: anchor, pct_of_full: 100.0}
+          conds: [{type: cross_above_series, ref: prev20_high}]
